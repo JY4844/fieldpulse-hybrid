@@ -28,6 +28,16 @@ export interface CloudUpgrade {
   reconciledAt: string;
 }
 
+export interface AttachedPhotoSummary {
+  fileName: string;
+  originalBytes: number;
+  compressedBytes: number;
+  bandwidthSavedPct: number;
+  hotspotPct: number;
+  estimatedPeakTempC: number;
+  previewDataUrl: string;
+}
+
 export interface FieldIncident {
   id: string;
   timestamp: string;
@@ -38,6 +48,7 @@ export interface FieldIncident {
   localTriage: LocalTriageResult;
   checkedActions: boolean[];
   syncStatus: "queued_offline" | "synced_cloud";
+  photo?: AttachedPhotoSummary;
   cloudUpgrade?: CloudUpgrade;
 }
 
