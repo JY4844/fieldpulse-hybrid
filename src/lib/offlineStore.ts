@@ -2,6 +2,7 @@ export type Severity = "P1-CRITICAL" | "P2-HIGH" | "P3-MEDIUM" | "P4-LOW";
 export type SectorId = "A" | "B" | "C" | "D";
 export type NetworkProfile = "offline" | "2g" | "online";
 export type RoutingPolicy = "adaptive" | "force_local" | "force_cloud";
+export type ClassificationLevel = "UNCLASSIFIED_FOUO" | "RESTRICTED_AIRGAP";
 
 export interface LocalTriageResult {
   severity: Severity;
@@ -44,10 +45,13 @@ export interface FieldIncident {
   sector: SectorId;
   title: string;
   rawNotes: string;
+  classification: ClassificationLevel;
+  prevHash: string;
+  recordHash: string;
   networkAtCapture: NetworkProfile;
   localTriage: LocalTriageResult;
   checkedActions: boolean[];
-  syncStatus: "queued_offline" | "synced_cloud";
+  syncStatus: "queued_offline" | "synced_cloud" | "airgap_locked";
   photo?: AttachedPhotoSummary;
   cloudUpgrade?: CloudUpgrade;
 }

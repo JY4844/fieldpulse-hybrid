@@ -15,6 +15,7 @@ import {
   type SystemicSynthesis,
 } from "./offlineStore";
 import { type LocalImageTelemetry } from "./thermalVision";
+import { sanitizeForCloudZeroTrust } from "./airgapCrypto";
 
 export interface ModeBenchmarkRow {
   mode: "ONLY_ON_DEVICE" | "PREFER_ON_DEVICE" | "PREFER_IN_CLOUD" | "ONLY_IN_CLOUD";
@@ -345,18 +346,24 @@ export async function triageIncidentHybrid(params: {
 }
 
 export async function reconcileQueueInCloud(
-  incidents: FieldIncident[]
+  allIncidents: FieldIncident[]
 ): Promise<{
   synthesis: SystemicSynthesis;
   upgradesById: Record<string, CloudUpgrade>;
+  excludedAirGapCount: number;
 }> {
   const t0 = performance.now();
+  // Mandatory Access Control (MAC): RESTRICTED_AIRGAP records NEVER leave the device
+  const incidents = allIncidents.filter(
+    (inc) => inc.classification !== "RESTRICTED_AIRGAP"
+  );
+  const excludedAirGapCount = allIncidents.length - incidents.length;
   const compactDeltaPayload = JSON.stringify(
     incidents.map((inc) => ({
       id: inc.id,
       sector: inc.sector,
-      title: inc.title,
-      notes: inc.rawNotes,
+      title: sanitizeForCloudZeroTrust(inc.title).sanitized,
+      notes: sanitizeForCloudZeroTrust(inc.rawNotes).sanitized,
       localSeverity: inc.localTriage.severity,
       localCategory: inc.localTriage.category,
       localConfidence: inc.localTriage.confidence,
@@ -431,6 +438,7 @@ Reconcile these offline-triaged field incidents, detect cross-sector systemic ha
           ics214Summary: data.ics214Summary,
         },
         upgradesById,
+        excludedAirGapCount,
       };
     } catch {
       // Fall through to deterministic cloud synthesis simulator for zero-config judges
@@ -546,9 +554,10 @@ Reconcile these offline-triaged field incidents, detect cross-sector systemic ha
             (inc, idx) =>
               `${idx + 1}. [${upgradesById[inc.id]?.revisedSeverity || inc.localTriage.severity}] Sector ${inc.sector}: ${inc.title}`
           ),
-      ics214Summary: `ICS-214 Activity Log: ${incidents.length} field incidents triaged offline via on-device AI and reconciled via compact ${(payloadBytes / 1024).toFixed(2)} KB cloud delta payload. Overall site risk: ${overallSiteRisk}.`,
+      ics214Summary: `ICS-214 Activity Log: ${incidents.length} sanitized UNCLASSIFIED//FOUO report(s) reconciled via ${(payloadBytes / 1024).toFixed(2)} KB cloud delta (${excludedAirGapCount} RESTRICTED-AIRGAP record(s) hard-blocked from cloud egress). Overall site risk: ${overallSiteRisk}.`,
     },
     upgradesById,
+    excludedAirGapCount,
   };
 }
 

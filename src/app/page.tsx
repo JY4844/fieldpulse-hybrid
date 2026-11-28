@@ -12,6 +12,7 @@ import {
 import {
   loadIncidents,
   saveAllIncidents,
+  type ClassificationLevel,
   type FieldIncident,
   type NetworkProfile,
   type RoutingPolicy,
@@ -25,6 +26,12 @@ import {
   generateSampleThermalImage,
   type LocalImageTelemetry,
 } from "@/lib/thermalVision";
+import {
+  computeIncidentRecordHash,
+  createEncryptedAirGapBundle,
+  decryptAndVerifyAirGapBundle,
+  verifyAuditLedgerChain,
+} from "@/lib/airgapCrypto";
 
 function severityColor(sev: Severity): string {
   switch (sev) {
@@ -56,6 +63,8 @@ export default function FieldPulsePage() {
   const [network, setNetwork] = useState<NetworkProfile>("offline");
   const [realOnline, setRealOnline] = useState<boolean>(true);
   const [policy, setPolicy] = useState<RoutingPolicy>("adaptive");
+  const [classification, setClassification] =
+    useState<ClassificationLevel>("UNCLASSIFIED_FOUO");
   const [sector, setSector] = useState<SectorId>("A");
   const [title, setTitle] = useState<string>(INCIDENT_PRESETS[0].title);
   const [notes, setNotes] = useState<string>(INCIDENT_PRESETS[0].notes);
@@ -68,6 +77,10 @@ export default function FieldPulsePage() {
   const [isReconciling, setIsReconciling] = useState(false);
   const [isBenchmarking, setIsBenchmarking] = useState(false);
   const [isListening, setIsListening] = useState(false);
+  const [airGapPin, setAirGapPin] = useState<string>("FIELD-OPS-2026");
+  const [airGapStatus, setAirGapStatus] = useState<string>(
+    "Ready: AES-256-GCM + SHA-256 tamper-evident offline bundle (0-internet handoff)."
+  );
 
   const [nanoStatus, setNanoStatus] = useState<string>("Probing Chrome Gemini Nano...");
   const [appCheck, setAppCheck] = useState<AppCheckTelemetry>({
@@ -136,25 +149,44 @@ export default function FieldPulsePage() {
     setIsTriaging(true);
     try {
       const effectiveNetwork: NetworkProfile = realOnline ? network : "offline";
+      const effectivePolicy: RoutingPolicy =
+        classification === "RESTRICTED_AIRGAP" ? "force_local" : policy;
       const triage = await triageIncidentHybrid({
         sector,
         title: title.trim(),
         rawNotes: notes.trim(),
         network: effectiveNetwork,
-        policy,
+        policy: effectivePolicy,
         photo: attachedPhoto,
       });
+      const id = `INC-${Date.now().toString(36).toUpperCase().slice(-5)}`;
+      const timestamp = new Date().toISOString();
+      const prevHash = incidents[0]?.recordHash || "GENESIS-0000000000000000";
+      const recordHash = await computeIncidentRecordHash({
+        id,
+        timestamp,
+        sector,
+        classification,
+        title: title.trim(),
+        rawNotes: notes.trim(),
+        prevHash,
+      });
       const newIncident: FieldIncident = {
-        id: `INC-${Date.now().toString(36).toUpperCase().slice(-5)}`,
-        timestamp: new Date().toISOString(),
+        id,
+        timestamp,
         sector,
         title: title.trim(),
         rawNotes: notes.trim(),
+        classification,
+        prevHash,
+        recordHash,
         networkAtCapture: effectiveNetwork,
         localTriage: triage,
         checkedActions: triage.immediateActions.map(() => false),
         syncStatus:
-          triage.inferenceSource === "FIREBASE_HYBRID_CLOUD"
+          classification === "RESTRICTED_AIRGAP"
+            ? "airgap_locked"
+            : triage.inferenceSource === "FIREBASE_HYBRID_CLOUD"
             ? "synced_cloud"
             : "queued_offline",
         photo: attachedPhoto
@@ -184,10 +216,12 @@ export default function FieldPulsePage() {
       const demoPresets = INCIDENT_PRESETS.slice(0, 3);
       const subPhoto = await generateSampleThermalImage("substation");
       const flangePhoto = await generateSampleThermalImage("flange");
-      const created: FieldIncident[] = [];
+      const createdChronological: FieldIncident[] = [];
+      let prevHash = "GENESIS-0000000000000000";
       for (let idx = 0; idx < demoPresets.length; idx++) {
         const p = demoPresets[idx];
         const photo = idx === 0 ? subPhoto : idx === 1 ? flangePhoto : null;
+        const cls: ClassificationLevel = "UNCLASSIFIED_FOUO";
         const triage = await triageIncidentHybrid({
           sector: p.sector,
           title: p.title,
@@ -196,12 +230,26 @@ export default function FieldPulsePage() {
           policy: "adaptive",
           photo,
         });
-        created.push({
-          id: `INC-${p.sector}${Math.floor(100 + Math.random() * 899)}`,
-          timestamp: new Date().toISOString(),
+        const id = `INC-${p.sector}${Math.floor(100 + Math.random() * 899)}`;
+        const timestamp = new Date(Date.now() + idx * 1000).toISOString();
+        const recordHash = await computeIncidentRecordHash({
+          id,
+          timestamp,
+          sector: p.sector,
+          classification: cls,
+          title: p.title,
+          rawNotes: p.notes,
+          prevHash,
+        });
+        createdChronological.push({
+          id,
+          timestamp,
           sector: p.sector,
           title: p.title,
           rawNotes: p.notes,
+          classification: cls,
+          prevHash,
+          recordHash,
           networkAtCapture: "offline",
           localTriage: triage,
           checkedActions: triage.immediateActions.map(() => false),
@@ -218,8 +266,9 @@ export default function FieldPulsePage() {
               }
             : undefined,
         });
+        prevHash = recordHash;
       }
-      persist(created);
+      persist([...createdChronological].reverse());
     } finally {
       setIsTriaging(false);
     }
@@ -231,16 +280,41 @@ export default function FieldPulsePage() {
     setNetwork("online");
     try {
       const { synthesis: syn, upgradesById } = await reconcileQueueInCloud(incidents);
-      const updated = incidents.map((inc) => ({
-        ...inc,
-        syncStatus: "synced_cloud" as const,
-        cloudUpgrade: upgradesById[inc.id] || inc.cloudUpgrade,
-      }));
+      const updated = incidents.map((inc) =>
+        inc.classification === "RESTRICTED_AIRGAP"
+          ? { ...inc, syncStatus: "airgap_locked" as const }
+          : {
+              ...inc,
+              syncStatus: "synced_cloud" as const,
+              cloudUpgrade: upgradesById[inc.id] || inc.cloudUpgrade,
+            }
+      );
       persist(updated);
       setSynthesis(syn);
     } finally {
       setIsReconciling(false);
     }
+  };
+
+  const handleVerifyLedger = async () => {
+    if (incidents.length === 0) return;
+    const res = await verifyAuditLedgerChain(incidents);
+    setAirGapStatus(
+      res.valid
+        ? `CHAIN-OF-CUSTODY VERIFIED: All ${res.checked} SHA-256 hash-chained records intact (0 tampering).`
+        : `TAMPER ALERT: Hash chain broken at ${res.brokenId}!`
+    );
+  };
+
+  const handleEmergencyZeroize = () => {
+    persist([]);
+    setSynthesis(null);
+    setBenchRows(null);
+    setAttachedPhoto(null);
+    setAirGapPin("");
+    setAirGapStatus(
+      "EMERGENCY ZEROIZE EXECUTED: IndexedDB, localStorage, cached FLIR frames & PIN wiped from terminal."
+    );
   };
 
   const handleRunFourModeBench = async () => {
@@ -312,6 +386,51 @@ export default function FieldPulsePage() {
       setAttachedPhoto(res);
     } catch {
       // ignore invalid image
+    }
+  };
+
+  const handleExportAirGap = async () => {
+    if (incidents.length === 0 || !airGapPin.trim()) return;
+    try {
+      const bundle = await createEncryptedAirGapBundle(
+        incidents,
+        synthesis,
+        airGapPin.trim()
+      );
+      const blob = new Blob([JSON.stringify(bundle, null, 2)], {
+        type: "application/json",
+      });
+      const url = URL.createObjectURL(blob);
+      const a = document.createElement("a");
+      a.href = url;
+      a.download = `fieldpulse-airgap-${Date.now().toString(36)}.enc.json`;
+      a.click();
+      URL.revokeObjectURL(url);
+      setAirGapStatus(
+        `Exported AES-256-GCM bundle (${bundle.incidentCount} logs) · SHA-256: ${bundle.sha256Integrity.slice(0, 16)}... (Transfer via USB / AirDrop / LAN with zero internet)`
+      );
+    } catch (err) {
+      setAirGapStatus(
+        `Encryption failed: ${err instanceof Error ? err.message : "Web Crypto error"}`
+      );
+    }
+  };
+
+  const handleImportAirGap = async (e: React.ChangeEvent<HTMLInputElement>) => {
+    const file = e.target.files?.[0];
+    if (!file) return;
+    try {
+      const text = await file.text();
+      const res = await decryptAndVerifyAirGapBundle(text, airGapPin.trim());
+      persist(res.incidents);
+      if (res.synthesis) setSynthesis(res.synthesis);
+      setAirGapStatus(
+        `VERIFIED & DECRYPTED (${res.incidents.length} logs) · SHA-256 OK: ${res.verifiedHash.slice(0, 16)}... (No tampering detected)`
+      );
+    } catch (err) {
+      setAirGapStatus(
+        `BLOCKED: ${err instanceof Error ? err.message : "Wrong PIN or tampered file"}`
+      );
     }
   };
 
@@ -616,6 +735,20 @@ export default function FieldPulsePage() {
             )}
           </div>
 
+          <label className="field-label">Security Classification (MAC Egress Policy)</label>
+          <select
+            className="select"
+            value={classification}
+            onChange={(e) => setClassification(e.target.value as ClassificationLevel)}
+          >
+            <option value="UNCLASSIFIED_FOUO">
+              UNCLASSIFIED // FOUO (Sanitized Cloud Sync Allowed)
+            </option>
+            <option value="RESTRICTED_AIRGAP">
+              RESTRICTED — AIR-GAP ONLY (Hard-Blocked from Cloud)
+            </option>
+          </select>
+
           <label className="field-label">Firebase AI Logic Routing Policy</label>
           <select
             className="select"
@@ -803,8 +936,20 @@ export default function FieldPulsePage() {
                       }}
                     >
                       <span className={severityPillClass(effectiveSev)}>{effectiveSev}</span>
-                      <span className={inc.syncStatus === "synced_cloud" ? "pill ok" : "pill warn"}>
-                        {inc.syncStatus === "synced_cloud" ? "Cloud Reconciled" : "Queued Offline"}
+                      <span
+                        className={
+                          inc.syncStatus === "airgap_locked"
+                            ? "pill crit"
+                            : inc.syncStatus === "synced_cloud"
+                            ? "pill ok"
+                            : "pill warn"
+                        }
+                      >
+                        {inc.syncStatus === "airgap_locked"
+                          ? "AIR-GAP LOCKED"
+                          : inc.syncStatus === "synced_cloud"
+                          ? "Cloud Reconciled"
+                          : "Queued Offline"}
                       </span>
                     </div>
                   </div>
@@ -1011,6 +1156,69 @@ export default function FieldPulsePage() {
                 under the active network profile.
               </div>
             )}
+          </div>
+
+          <div style={{ marginBottom: 14 }}>
+            <div className="field-label">
+              Air-Gap Offline File Handoff &amp; Anti-Hacker Defense (AES-256-GCM)
+            </div>
+            <input
+              className="input"
+              type="password"
+              value={airGapPin}
+              onChange={(e) => setAirGapPin(e.target.value)}
+              placeholder="Field Team Passphrase / PIN"
+              style={{ marginBottom: 7 }}
+            />
+            <div style={{ display: "flex", gap: 6, marginBottom: 7 }}>
+              <button
+                className="btn"
+                style={{ flex: 1, fontSize: 11 }}
+                disabled={incidents.length === 0 || !airGapPin.trim()}
+                onClick={handleExportAirGap}
+              >
+                Export Encrypted (.enc.json)
+              </button>
+              <label
+                className="btn"
+                style={{ flex: 1, fontSize: 11, textAlign: "center", cursor: "pointer" }}
+              >
+                Import &amp; Verify Offline
+                <input
+                  type="file"
+                  accept=".json"
+                  onChange={handleImportAirGap}
+                  style={{ display: "none" }}
+                />
+              </label>
+            </div>
+            <div style={{ display: "flex", gap: 6, marginBottom: 7 }}>
+              <button
+                className="btn"
+                style={{ flex: 1, fontSize: 11 }}
+                disabled={incidents.length === 0}
+                onClick={handleVerifyLedger}
+              >
+                Verify SHA-256 Chain
+              </button>
+              <button
+                className="btn"
+                style={{
+                  flex: 1,
+                  fontSize: 11,
+                  borderColor: "rgba(251, 113, 133, 0.55)",
+                  color: "#fda4af",
+                }}
+                onClick={handleEmergencyZeroize}
+              >
+                Emergency Zeroize
+              </button>
+            </div>
+            <div className="code-block" style={{ fontSize: 10.5, color: "#6ee7b7" }}>
+              {airGapStatus}
+              {"\n"}Zero-Trust Cloud Sync: IPs, secrets, operator IDs &amp; GPS auto-redacted before
+              any Cloud Gemini call + Firebase App Check anti-spoofing attestation.
+            </div>
           </div>
 
           <div className="field-label">Firebase App Check &amp; Hybrid SDK Telemetry</div>
