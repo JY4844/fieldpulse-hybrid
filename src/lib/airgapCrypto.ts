@@ -57,6 +57,7 @@ export async function computeIncidentRecordHash(params: {
   category: string;
   immediateActions: string[];
   photoFileName?: string;
+  photoSha256?: string;
   prevHash: string;
 }): Promise<string> {
   const canonical = JSON.stringify({
@@ -73,6 +74,7 @@ export async function computeIncidentRecordHash(params: {
     category: params.category,
     immediateActions: params.immediateActions,
     photoFileName: params.photoFileName || null,
+    photoSha256: params.photoSha256 || null,
   });
   return sha256Hex(canonical);
 }
@@ -91,6 +93,18 @@ export async function verifyAuditLedgerChain(
         reason: "prevHash link mismatch (deleted or reordered record)",
       };
     }
+    if (inc.photo?.previewDataUrl && inc.photo.photoSha256) {
+      const b64 = inc.photo.previewDataUrl.split(",")[1] || "";
+      const actualPhotoHash = await sha256Hex(b64);
+      if (actualPhotoHash !== inc.photo.photoSha256) {
+        return {
+          valid: false,
+          checked: chronological.length,
+          brokenId: inc.id,
+          reason: "photo pixel SHA-256 mismatch (attached image altered)",
+        };
+      }
+    }
     const recomputed = await computeIncidentRecordHash({
       id: inc.id,
       sequence: inc.sequence || 0,
@@ -104,6 +118,7 @@ export async function verifyAuditLedgerChain(
       category: inc.localTriage.category,
       immediateActions: inc.localTriage.immediateActions,
       photoFileName: inc.photo?.fileName,
+      photoSha256: inc.photo?.photoSha256,
       prevHash: inc.prevHash,
     });
     if (recomputed !== inc.recordHash) {
@@ -111,7 +126,7 @@ export async function verifyAuditLedgerChain(
         valid: false,
         checked: chronological.length,
         brokenId: inc.id,
-        reason: "recordHash mismatch (text, severity, classification, or checklist altered)",
+        reason: "recordHash mismatch (text, severity, classification, photo, or checklist altered)",
       };
     }
     expectedPrev = inc.recordHash;
@@ -157,6 +172,7 @@ export function sanitizeForCloudZeroTrust(text: string): {
     [/\b\d{3}-\d{2}-\d{4}\b/g, "[REDACTED_SSN]"],
     [/\b[A-Za-z0-9._%+-]+@[A-Za-z0-9.-]+\.[A-Za-z]{2,}\b/g, "[REDACTED_EMAIL]"],
     [/\b(?:\+?\d{1,3}[-.\s]?)?(?:\(?\d{2,4}\)?[-.\s]?)\d{3,4}[-.\s]?\d{4}\b/g, "[REDACTED_PHONE]"],
+    [/\b\d{1,5}\s+[A-Za-z0-9.'-]{2,24}(?:\s+[A-Za-z0-9.'-]{2,20}){0,2}\s+(?:St|Street|Ave|Avenue|Rd|Road|Blvd|Boulevard|Ln|Lane|Dr|Drive|Ct|Way)\b/gi, "[REDACTED_ADDRESS]"],
     [/\b-?\d{1,2}\.\d{3,},\s*-?\d{1,3}\.\d{3,}\b/g, "[REDACTED_GPS]"],
   ];
   let out = text;

@@ -51,6 +51,7 @@ export interface AttachedPhotoSummary {
   bandwidthSavedPct: number;
   hotspotPct: number;
   estimatedPeakTempC: number;
+  photoSha256: string;
   previewDataUrl: string;
 }
 
@@ -191,6 +192,7 @@ export async function saveAllIncidents(incidents: FieldIncident[]): Promise<void
         resolve();
       };
     } catch {
+      db.close();
       resolve();
     }
   });

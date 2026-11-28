@@ -1,3 +1,5 @@
+import { sha256Hex } from "./airgapCrypto";
+
 export interface LocalImageTelemetry {
   fileName: string;
   originalBytes: number;
@@ -5,6 +7,7 @@ export interface LocalImageTelemetry {
   bandwidthSavedPct: number;
   hotspotPct: number;
   estimatedPeakTempC: number;
+  photoSha256: string;
   previewDataUrl: string;
   base64Payload: string;
   mimeType: string;
@@ -73,6 +76,7 @@ export function generateSampleThermalImage(
         bandwidthSavedPct: 99.6,
         hotspotPct: meta.pct,
         estimatedPeakTempC: meta.temp,
+        photoSha256: "NO_CANVAS_HASH",
         previewDataUrl: "",
         base64Payload: "",
         mimeType: "image/jpeg",
@@ -119,18 +123,21 @@ export function generateSampleThermalImage(
     const compressedBytes = Math.round((base64Payload.length * 3) / 4);
     const simulatedRawCameraBytes = 2_450_000;
 
-    resolve({
-      fileName: meta.file,
-      originalBytes: simulatedRawCameraBytes,
-      compressedBytes,
-      bandwidthSavedPct: Number(
-        (((simulatedRawCameraBytes - compressedBytes) / simulatedRawCameraBytes) * 100).toFixed(1)
-      ),
-      hotspotPct: meta.pct,
-      estimatedPeakTempC: meta.temp,
-      previewDataUrl: dataUrl,
-      base64Payload,
-      mimeType: "image/jpeg",
+    void sha256Hex(base64Payload).then((photoSha256) => {
+      resolve({
+        fileName: meta.file,
+        originalBytes: simulatedRawCameraBytes,
+        compressedBytes,
+        bandwidthSavedPct: Number(
+          (((simulatedRawCameraBytes - compressedBytes) / simulatedRawCameraBytes) * 100).toFixed(1)
+        ),
+        hotspotPct: meta.pct,
+        estimatedPeakTempC: meta.temp,
+        photoSha256,
+        previewDataUrl: dataUrl,
+        base64Payload,
+        mimeType: "image/jpeg",
+      });
     });
   });
 }
@@ -179,16 +186,19 @@ export function analyzeUploadedFieldPhoto(file: File): Promise<LocalImageTelemet
         const bandwidthSavedPct = Number(
           (((originalBytes - compressedBytes) / originalBytes) * 100).toFixed(1)
         );
-        resolve({
-          fileName: file.name,
-          originalBytes,
-          compressedBytes,
-          bandwidthSavedPct: Math.max(0, bandwidthSavedPct),
-          hotspotPct,
-          estimatedPeakTempC,
-          previewDataUrl: dataUrl,
-          base64Payload,
-          mimeType: "image/jpeg",
+        void sha256Hex(base64Payload).then((photoSha256) => {
+          resolve({
+            fileName: file.name,
+            originalBytes,
+            compressedBytes,
+            bandwidthSavedPct: Math.max(0, bandwidthSavedPct),
+            hotspotPct,
+            estimatedPeakTempC,
+            photoSha256,
+            previewDataUrl: dataUrl,
+            base64Payload,
+            mimeType: "image/jpeg",
+          });
         });
       };
       img.src = String(reader.result);

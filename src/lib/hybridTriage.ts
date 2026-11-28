@@ -596,8 +596,9 @@ Reconcile these sanitized offline household/personal reports, detect hidden cros
     : `You are a senior critical-infrastructure incident commander using Cloud Gemini via Firebase AI Logic.
 Reconcile these sanitized offline field reports, detect cross-sector systemic cascades that individual offline reports missed, and return strict JSON with ICS-214/OSHA references.\nIncidents:\n${compactDeltaPayload}`;
 
-  // Tier 1: Real Firebase AI Logic Cloud Inference (InferenceMode.ONLY_IN_CLOUD)
+  // Tier 1: Real Firebase AI Logic Cloud Inference (InferenceMode.ONLY_IN_CLOUD + multimodal inlineData)
   const ai = getFirebaseAI();
+  let cloudFallbackNote = "Add .env.local Firebase keys for Live Gemini 2.5 Flash";
   if (ai && incidents.length > 0) {
     try {
       const model = getGenerativeModel(ai, {
@@ -611,7 +612,16 @@ Reconcile these sanitized offline field reports, detect cross-sector systemic ca
           },
         },
       });
-      const res = await model.generateContent(prompt);
+      const parts: Array<string | { inlineData: { mimeType: string; data: string } }> = [prompt];
+      let livePhotoBytes = 0;
+      for (const inc of incidents) {
+        const b64 = inc.photo?.previewDataUrl?.split(",")[1];
+        if (b64) {
+          parts.push({ inlineData: { mimeType: "image/jpeg", data: b64 } });
+          livePhotoBytes += Math.round((b64.length * 3) / 4);
+        }
+      }
+      const res = await model.generateContent(parts);
       const data = parseStrictJson(res.response.text()) as {
         overallSiteRisk?: Severity;
         headline?: string;
@@ -672,7 +682,7 @@ Reconcile these sanitized offline field reports, detect cross-sector systemic ca
           engineLabel: "Firebase AI Logic · Live Cloud Gemini 2.5 Flash",
           isSimulated: false,
           latencyMs: Math.round(performance.now() - t0),
-          payloadBytes,
+          payloadBytes: payloadBytes + livePhotoBytes,
           redactedTokenCount,
           excludedAirGapCount,
           overallSiteRisk: VALID_SEVERITIES.includes(data.overallSiteRisk as Severity)
@@ -687,8 +697,8 @@ Reconcile these sanitized offline field reports, detect cross-sector systemic ca
         upgradesById,
         excludedAirGapCount,
       };
-    } catch {
-      // Fall through to deterministic cloud synthesis simulator
+    } catch (err) {
+      cloudFallbackNote = `Live Firebase Cloud fallback: ${err instanceof Error ? err.message : "network/config error"}`;
     }
   }
 
@@ -790,7 +800,7 @@ Reconcile these sanitized offline field reports, detect cross-sector systemic ca
       id: `syn-${Date.now().toString(36)}`,
       generatedAt: nowIso,
       scale,
-      engineLabel: "Demo Cloud Simulator (Add .env.local Firebase keys for Live Gemini 2.5 Flash)",
+      engineLabel: `Demo Cloud Simulator (${cloudFallbackNote})`,
       isSimulated: true,
       latencyMs: Math.max(12, Math.round(performance.now() - t0)),
       payloadBytes,

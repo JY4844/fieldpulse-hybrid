@@ -95,6 +95,7 @@ export default function FieldPulsePage() {
   );
 
   const [nanoStatus, setNanoStatus] = useState<string>("Probing Chrome Gemini Nano...");
+  const [pwaStatus, setPwaStatus] = useState<string>("Registering Offline PWA Cache...");
   const [appCheck, setAppCheck] = useState<AppCheckTelemetry>({
     initialized: false,
     provider: "Not Configured (Zero-Config Local)",
@@ -120,6 +121,14 @@ export default function FieldPulsePage() {
     });
     void detectChromeNanoAvailability().then((res) => setNanoStatus(res.status));
     void probeAppCheckStatus().then((res) => setAppCheck(res));
+    if ("serviceWorker" in navigator) {
+      navigator.serviceWorker
+        .register("./sw.js")
+        .then(() => setPwaStatus("Active (Reloads Offline in Airplane Mode)"))
+        .catch(() => setPwaStatus("Local Dev / SW Skipped"));
+    } else {
+      setPwaStatus("Service Worker Unsupported");
+    }
 
     return () => {
       window.removeEventListener("online", onOnline);
@@ -218,6 +227,7 @@ export default function FieldPulsePage() {
         category: triage.category,
         immediateActions: triage.immediateActions,
         photoFileName: attachedPhoto?.fileName,
+        photoSha256: attachedPhoto?.photoSha256,
         prevHash,
       });
 
@@ -249,6 +259,7 @@ export default function FieldPulsePage() {
               bandwidthSavedPct: attachedPhoto.bandwidthSavedPct,
               hotspotPct: attachedPhoto.hotspotPct,
               estimatedPeakTempC: attachedPhoto.estimatedPeakTempC,
+              photoSha256: attachedPhoto.photoSha256,
               previewDataUrl: attachedPhoto.previewDataUrl,
             }
           : undefined,
@@ -349,6 +360,7 @@ export default function FieldPulsePage() {
           category: triage.category,
           immediateActions: triage.immediateActions,
           photoFileName: item.photo?.fileName,
+          photoSha256: item.photo?.photoSha256,
           prevHash,
         });
         createdChronological.push({
@@ -375,6 +387,7 @@ export default function FieldPulsePage() {
                 bandwidthSavedPct: item.photo.bandwidthSavedPct,
                 hotspotPct: item.photo.hotspotPct,
                 estimatedPeakTempC: item.photo.estimatedPeakTempC,
+                photoSha256: item.photo.photoSha256,
                 previewDataUrl: item.photo.previewDataUrl,
               }
             : undefined,
@@ -426,8 +439,32 @@ export default function FieldPulsePage() {
     const res = await verifyAuditLedgerChain(incidentsRef.current);
     setAirGapStatus(
       res.valid
-        ? `CHAIN-OF-CUSTODY VERIFIED: All ${res.checked} canonical SHA-256 records (text + severity + checklist + classification) intact.`
+        ? `CHAIN-OF-CUSTODY VERIFIED: All ${res.checked} canonical SHA-256 records (text + severity + checklist + photo pixel hash) intact.`
         : `TAMPER ALERT at ${res.brokenId}: ${res.reason}`
+    );
+  };
+
+  const handleSimulateTamperTest = async () => {
+    if (incidentsRef.current.length === 0) return;
+    // Non-destructive simulation: clone ledger and alter severity of newest record (P2/P1 -> P4-LOW)
+    const tamperedClone = incidentsRef.current.map((inc, idx) =>
+      idx === 0
+        ? {
+            ...inc,
+            localTriage: {
+              ...inc.localTriage,
+              severity: (inc.localTriage.severity === "P4-LOW"
+                ? "P1-CRITICAL"
+                : "P4-LOW") as Severity,
+            },
+          }
+        : inc
+    );
+    const res = await verifyAuditLedgerChain(tamperedClone);
+    setAirGapStatus(
+      !res.valid
+        ? `TAMPER TEST PASSED (Attack Caught!): Simulated severity downgrade on ${res.brokenId} blocked — ${res.reason}. (Real ledger untouched.)`
+        : "Unexpected: tamper test did not trigger."
     );
   };
 
@@ -811,7 +848,9 @@ export default function FieldPulsePage() {
           <div className="stat-value" style={{ color: queuedCount > 0 ? "#fbbf24" : "#34d399" }}>
             {queuedCount} Queued
           </div>
-          <div className="stat-sub">{airGapLockedCount} MAC air-gap locked</div>
+          <div className="stat-sub">
+            {airGapLockedCount} {isPersonal ? "private · device only" : "MAC air-gap locked"}
+          </div>
         </div>
         <div className="stat-card">
           <div className="stat-label">Avg Local Triage</div>
@@ -1341,7 +1380,9 @@ export default function FieldPulsePage() {
                 <div className="code-block">
                   {synthesis.ics214Summary}
                   {"\n"}PII/Secrets Redacted Locally: {synthesis.redactedTokenCount} token(s)
-                  {"\n"}MAC Air-Gap Blocked from Cloud: {synthesis.excludedAirGapCount} record(s)
+                  {"\n"}
+                  {isPersonal ? "Private Notes Kept On-Device" : "MAC Air-Gap Blocked from Cloud"}:{" "}
+                  {synthesis.excludedAirGapCount} record(s)
                   {"\n"}Compact Delta: {(synthesis.payloadBytes / 1024).toFixed(2)} KB ·{" "}
                   {synthesis.latencyMs}ms
                 </div>
@@ -1469,6 +1510,14 @@ export default function FieldPulsePage() {
               </button>
               <button
                 className="btn"
+                style={{ flex: 1, fontSize: 11 }}
+                disabled={incidents.length === 0}
+                onClick={handleSimulateTamperTest}
+              >
+                Simulate Tamper Test
+              </button>
+              <button
+                className="btn"
                 style={{
                   flex: 1,
                   fontSize: 11,
@@ -1485,11 +1534,11 @@ export default function FieldPulsePage() {
             </div>
           </div>
 
-          <div className="field-label">Firebase App Check &amp; Hybrid SDK Telemetry</div>
+          <div className="field-label">Firebase App Check, PWA &amp; Hybrid SDK Telemetry</div>
           <div className="code-block">
             {`Provider: ${appCheck.provider}\nLive Token Verified: ${
               appCheck.tokenIssued ? `YES (${appCheck.tokenPreview})` : "NO (Zero-Config Demo Mode)"
-            }\nChrome Nano: ${nanoStatus}\nNote: ${appCheck.note}`}
+            }\nPWA Offline Cache: ${pwaStatus}\nChrome Nano: ${nanoStatus}\nNote: ${appCheck.note}`}
           </div>
         </section>
       </main>

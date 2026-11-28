@@ -1,0 +1,9 @@
+{
+  "name": "FieldPulse Hybrid",
+  "short_name": "FieldPulse",
+  "description": "Dual-Scale Offline-First Field Triage & Speculative Cloud Reconciliation (Personal Emergency to Sovereign Infrastructure).",
+  "start_url": "./",
+  "display": "standalone",
+  "background_color": "#070b14",
+  "theme_color": "#0ea5e9"
+}
