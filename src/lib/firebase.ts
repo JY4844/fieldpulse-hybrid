@@ -2,7 +2,6 @@ import { initializeApp, getApps, getApp, type FirebaseApp } from "firebase/app";
 import {
   initializeAppCheck,
   ReCaptchaV3Provider,
-  CustomProvider,
   getToken,
   type AppCheck,
 } from "firebase/app-check";
@@ -10,7 +9,7 @@ import { getAI, GoogleAIBackend, type AI } from "firebase/ai";
 
 export interface AppCheckTelemetry {
   initialized: boolean;
-  provider: "reCAPTCHA v3" | "Debug CustomProvider" | "Not Configured";
+  provider: "reCAPTCHA v3 (Live)" | "reCAPTCHA v3 + Debug Token" | "Not Configured (Zero-Config Local)";
   tokenIssued: boolean;
   tokenPreview: string | null;
   expiresAt: string | null;
@@ -50,43 +49,37 @@ export function ensureAppCheck(app: FirebaseApp): {
   provider: AppCheckTelemetry["provider"];
 } {
   if (typeof window === "undefined") {
-    return { appCheck: null, provider: "Not Configured" };
+    return { appCheck: null, provider: "Not Configured (Zero-Config Local)" };
   }
   const siteKey = process.env.NEXT_PUBLIC_FIREBASE_APPCHECK_SITE_KEY || "";
+  const debugEnv = process.env.NEXT_PUBLIC_FIREBASE_APPCHECK_DEBUG_TOKEN || "";
+
+  if (!siteKey) {
+    return { appCheck: null, provider: "Not Configured (Zero-Config Local)" };
+  }
+
   if (cachedAppCheck) {
     return {
       appCheck: cachedAppCheck,
-      provider: siteKey ? "reCAPTCHA v3" : "Debug CustomProvider",
+      provider: debugEnv ? "reCAPTCHA v3 + Debug Token" : "reCAPTCHA v3 (Live)",
     };
   }
 
   try {
-    if (siteKey) {
-      cachedAppCheck = initializeAppCheck(app, {
-        provider: new ReCaptchaV3Provider(siteKey),
-        isTokenAutoRefreshEnabled: true,
-      });
-      return { appCheck: cachedAppCheck, provider: "reCAPTCHA v3" };
-    }
-
-    const debugEnv = process.env.NEXT_PUBLIC_FIREBASE_APPCHECK_DEBUG_TOKEN;
     if (debugEnv && debugEnv !== "false") {
       (self as unknown as Record<string, unknown>).FIREBASE_APPCHECK_DEBUG_TOKEN =
         debugEnv === "true" ? true : debugEnv;
     }
-
     cachedAppCheck = initializeAppCheck(app, {
-      provider: new CustomProvider({
-        getToken: async () => ({
-          token: `debug-fieldpulse-${Date.now().toString(36)}`,
-          expireTimeMillis: Date.now() + 30 * 60 * 1000,
-        }),
-      }),
+      provider: new ReCaptchaV3Provider(siteKey),
       isTokenAutoRefreshEnabled: true,
     });
-    return { appCheck: cachedAppCheck, provider: "Debug CustomProvider" };
+    return {
+      appCheck: cachedAppCheck,
+      provider: debugEnv ? "reCAPTCHA v3 + Debug Token" : "reCAPTCHA v3 (Live)",
+    };
   } catch {
-    return { appCheck: null, provider: "Not Configured" };
+    return { appCheck: null, provider: "Not Configured (Zero-Config Local)" };
   }
 }
 
@@ -97,7 +90,7 @@ export function getFirebaseAI(): AI | null {
   if (!cachedAI) {
     cachedAI = getAI(app, {
       backend: new GoogleAIBackend(),
-      useLimitedUseAppCheckTokens: true,
+      useLimitedUseAppCheckTokens: Boolean(cachedAppCheck),
     });
   }
   return cachedAI;
@@ -108,11 +101,11 @@ export async function probeAppCheckStatus(): Promise<AppCheckTelemetry> {
   if (!app) {
     return {
       initialized: false,
-      provider: "Not Configured",
+      provider: "Not Configured (Zero-Config Local)",
       tokenIssued: false,
       tokenPreview: null,
       expiresAt: null,
-      note: "Zero-config on-device mode active. Add .env.local Firebase keys to enable live App Check + Cloud Gemini reconciliation.",
+      note: "Running in zero-config on-device/demo mode. Set NEXT_PUBLIC_FIREBASE_* + NEXT_PUBLIC_FIREBASE_APPCHECK_SITE_KEY in .env.local for live Firebase App Check attestation.",
     };
   }
 
@@ -120,11 +113,11 @@ export async function probeAppCheckStatus(): Promise<AppCheckTelemetry> {
   if (!appCheck) {
     return {
       initialized: false,
-      provider: "Not Configured",
+      provider: "Not Configured (Zero-Config Local)",
       tokenIssued: false,
       tokenPreview: null,
       expiresAt: null,
-      note: "App Check initialization skipped in non-browser environment.",
+      note: "Firebase configured, but NEXT_PUBLIC_FIREBASE_APPCHECK_SITE_KEY is missing — never minting fake tokens.",
     };
   }
 
@@ -140,7 +133,7 @@ export async function probeAppCheckStatus(): Promise<AppCheckTelemetry> {
       tokenIssued: true,
       tokenPreview: preview,
       expiresAt: new Date(Date.now() + 30 * 60 * 1000).toLocaleTimeString(),
-      note: "Limited-use App Check token attestation verified for Firebase AI Logic.",
+      note: "Genuine Firebase App Check token verified via ReCaptchaV3Provider.",
     };
   } catch (err) {
     return {
@@ -149,7 +142,7 @@ export async function probeAppCheckStatus(): Promise<AppCheckTelemetry> {
       tokenIssued: false,
       tokenPreview: null,
       expiresAt: null,
-      note: `App Check initialized (${provider}); token fetch deferred offline (${err instanceof Error ? err.message : "offline"}).`,
+      note: `App Check initialized (${provider}), token exchange deferred offline (${err instanceof Error ? err.message : "offline"}).`,
     };
   }
 }

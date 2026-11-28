@@ -1,12 +1,21 @@
 export type Severity = "P1-CRITICAL" | "P2-HIGH" | "P3-MEDIUM" | "P4-LOW";
 export type SectorId = "A" | "B" | "C" | "D";
 export type NetworkProfile = "offline" | "2g" | "online";
-export type RoutingPolicy = "adaptive" | "force_local" | "force_cloud";
+export type RoutingPolicy = "adaptive" | "force_local" | "prefer_cloud" | "force_cloud";
 export type ClassificationLevel = "UNCLASSIFIED_FOUO" | "RESTRICTED_AIRGAP";
+export type MissionScale = "personal" | "national";
 
 export interface LocalTriageResult {
   severity: Severity;
-  category: "Electrical" | "Thermal" | "Structural" | "Hazmat" | "Comms";
+  category:
+    | "Electrical"
+    | "Thermal"
+    | "Structural"
+    | "Hazmat"
+    | "Comms"
+    | "Medical"
+    | "Utility"
+    | "Evacuation";
   confidence: number;
   summary: string;
   immediateActions: string[];
@@ -14,9 +23,15 @@ export interface LocalTriageResult {
   requiresCloudEscalation: boolean;
   escalationReason: string;
   engineLabel: string;
-  inferenceSource: "ON_DEVICE_NANO" | "FIREBASE_HYBRID_LOCAL" | "FIREBASE_HYBRID_CLOUD" | "ON_DEVICE_FALLBACK";
+  inferenceSource:
+    | "ON_DEVICE_NANO"
+    | "FIREBASE_HYBRID_LOCAL"
+    | "FIREBASE_HYBRID_CLOUD"
+    | "ON_DEVICE_FALLBACK"
+    | "BLOCKED_OFFLINE";
   latencyMs: number;
   cloudBytesSent: number;
+  redactedBeforeCloud: number;
 }
 
 export interface CloudUpgrade {
@@ -41,7 +56,9 @@ export interface AttachedPhotoSummary {
 
 export interface FieldIncident {
   id: string;
+  sequence: number;
   timestamp: string;
+  scale: MissionScale;
   sector: SectorId;
   title: string;
   rawNotes: string;
@@ -59,9 +76,13 @@ export interface FieldIncident {
 export interface SystemicSynthesis {
   id: string;
   generatedAt: string;
+  scale: MissionScale;
   engineLabel: string;
+  isSimulated: boolean;
   latencyMs: number;
   payloadBytes: number;
+  redactedTokenCount: number;
+  excludedAirGapCount: number;
   overallSiteRisk: Severity;
   headline: string;
   rootCauseHypothesis: string;
@@ -79,7 +100,7 @@ export interface SystemicSynthesis {
 
 const DB_NAME = "fieldpulse-hybrid-db";
 const STORE_NAME = "incidents";
-const LS_KEY = "fieldpulse-hybrid-incidents-v1";
+const LS_KEY = "fieldpulse-hybrid-incidents-v2";
 
 function openDB(): Promise<IDBDatabase | null> {
   if (typeof window === "undefined" || !("indexedDB" in window)) {
@@ -102,6 +123,13 @@ function openDB(): Promise<IDBDatabase | null> {
   });
 }
 
+function sortNewestFirst(items: FieldIncident[]): FieldIncident[] {
+  return [...items].sort((a, b) => {
+    const seqDiff = (b.sequence || 0) - (a.sequence || 0);
+    return seqDiff !== 0 ? seqDiff : b.timestamp.localeCompare(a.timestamp);
+  });
+}
+
 export async function loadIncidents(): Promise<FieldIncident[]> {
   const db = await openDB();
   if (db) {
@@ -112,26 +140,35 @@ export async function loadIncidents(): Promise<FieldIncident[]> {
         const req = store.getAll();
         req.onsuccess = () => {
           const items = (req.result as FieldIncident[]) || [];
-          items.sort((a, b) => b.timestamp.localeCompare(a.timestamp));
-          resolve(items);
+          db.close();
+          resolve(sortNewestFirst(items));
         };
-        req.onerror = () => resolve([]);
+        req.onerror = () => {
+          db.close();
+          resolve([]);
+        };
       } catch {
+        db.close();
         resolve([]);
       }
     });
   }
   try {
     const raw = window.localStorage.getItem(LS_KEY);
-    return raw ? (JSON.parse(raw) as FieldIncident[]) : [];
+    return raw ? sortNewestFirst(JSON.parse(raw) as FieldIncident[]) : [];
   } catch {
     return [];
   }
 }
 
 export async function saveAllIncidents(incidents: FieldIncident[]): Promise<void> {
+  // Store lightweight metadata copy in localStorage (strip large photo previews to avoid 5MB quota overflow)
   try {
-    window.localStorage.setItem(LS_KEY, JSON.stringify(incidents));
+    const compact = incidents.map((inc) => ({
+      ...inc,
+      photo: inc.photo ? { ...inc.photo, previewDataUrl: "" } : undefined,
+    }));
+    window.localStorage.setItem(LS_KEY, JSON.stringify(compact));
   } catch {
     // ignore storage quota errors
   }
@@ -145,8 +182,37 @@ export async function saveAllIncidents(incidents: FieldIncident[]): Promise<void
       for (const item of incidents) {
         store.put(item);
       }
-      tx.oncomplete = () => resolve();
-      tx.onerror = () => resolve();
+      tx.oncomplete = () => {
+        db.close();
+        resolve();
+      };
+      tx.onerror = () => {
+        db.close();
+        resolve();
+      };
+    } catch {
+      resolve();
+    }
+  });
+}
+
+/**
+ * Cryptographic terminal wipe: removes localStorage key and deletes the entire IndexedDB database.
+ */
+export async function zeroizeAllStorage(): Promise<void> {
+  try {
+    window.localStorage.removeItem(LS_KEY);
+    window.localStorage.removeItem("fieldpulse-hybrid-incidents-v1");
+  } catch {
+    // ignore
+  }
+  if (typeof window === "undefined" || !("indexedDB" in window)) return;
+  await new Promise<void>((resolve) => {
+    try {
+      const req = window.indexedDB.deleteDatabase(DB_NAME);
+      req.onsuccess = () => resolve();
+      req.onerror = () => resolve();
+      req.onblocked = () => resolve();
     } catch {
       resolve();
     }

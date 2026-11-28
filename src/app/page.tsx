@@ -1,6 +1,6 @@
 "use client";
 
-import React, { useEffect, useMemo, useState } from "react";
+import React, { useEffect, useMemo, useRef, useState } from "react";
 import { probeAppCheckStatus, type AppCheckTelemetry } from "@/lib/firebase";
 import {
   detectChromeNanoAvailability,
@@ -12,15 +12,17 @@ import {
 import {
   loadIncidents,
   saveAllIncidents,
+  zeroizeAllStorage,
   type ClassificationLevel,
   type FieldIncident,
+  type MissionScale,
   type NetworkProfile,
   type RoutingPolicy,
   type SectorId,
   type Severity,
   type SystemicSynthesis,
 } from "@/lib/offlineStore";
-import { INCIDENT_PRESETS, SECTORS } from "@/lib/presets";
+import { PRESETS_BY_SCALE, SECTORS_BY_SCALE } from "@/lib/presets";
 import {
   analyzeUploadedFieldPhoto,
   generateSampleThermalImage,
@@ -60,32 +62,42 @@ function severityPillClass(sev: Severity): string {
 }
 
 export default function FieldPulsePage() {
+  const [scale, setScale] = useState<MissionScale>("national");
   const [network, setNetwork] = useState<NetworkProfile>("offline");
   const [realOnline, setRealOnline] = useState<boolean>(true);
   const [policy, setPolicy] = useState<RoutingPolicy>("adaptive");
   const [classification, setClassification] =
     useState<ClassificationLevel>("UNCLASSIFIED_FOUO");
   const [sector, setSector] = useState<SectorId>("A");
-  const [title, setTitle] = useState<string>(INCIDENT_PRESETS[0].title);
-  const [notes, setNotes] = useState<string>(INCIDENT_PRESETS[0].notes);
+
+  const activeSectors = SECTORS_BY_SCALE[scale];
+  const activePresets = PRESETS_BY_SCALE[scale];
+
+  const [title, setTitle] = useState<string>(PRESETS_BY_SCALE.national[0].title);
+  const [notes, setNotes] = useState<string>(PRESETS_BY_SCALE.national[0].notes);
   const [attachedPhoto, setAttachedPhoto] = useState<LocalImageTelemetry | null>(null);
+  const [photoError, setPhotoError] = useState<string | null>(null);
 
   const [incidents, setIncidents] = useState<FieldIncident[]>([]);
+  const incidentsRef = useRef<FieldIncident[]>([]);
   const [synthesis, setSynthesis] = useState<SystemicSynthesis | null>(null);
   const [benchRows, setBenchRows] = useState<ModeBenchmarkRow[] | null>(null);
+  const [showOfflineGuide, setShowOfflineGuide] = useState<boolean>(false);
+
   const [isTriaging, setIsTriaging] = useState(false);
   const [isReconciling, setIsReconciling] = useState(false);
   const [isBenchmarking, setIsBenchmarking] = useState(false);
   const [isListening, setIsListening] = useState(false);
-  const [airGapPin, setAirGapPin] = useState<string>("FIELD-OPS-2026");
+
+  const [airGapPin, setAirGapPin] = useState<string>("");
   const [airGapStatus, setAirGapStatus] = useState<string>(
-    "Ready: AES-256-GCM + SHA-256 tamper-evident offline bundle (0-internet handoff)."
+    "Enter an 8+ char passphrase to export/import AES-256-GCM + PBKDF2-600K offline bundles."
   );
 
   const [nanoStatus, setNanoStatus] = useState<string>("Probing Chrome Gemini Nano...");
   const [appCheck, setAppCheck] = useState<AppCheckTelemetry>({
     initialized: false,
-    provider: "Not Configured",
+    provider: "Not Configured (Zero-Config Local)",
     tokenIssued: false,
     tokenPreview: null,
     expiresAt: null,
@@ -102,7 +114,10 @@ export default function FieldPulsePage() {
     window.addEventListener("online", onOnline);
     window.addEventListener("offline", onOffline);
 
-    void loadIncidents().then((loaded) => setIncidents(loaded));
+    void loadIncidents().then((loaded) => {
+      incidentsRef.current = loaded;
+      setIncidents(loaded);
+    });
     void detectChromeNanoAvailability().then((res) => setNanoStatus(res.status));
     void probeAppCheckStatus().then((res) => setAppCheck(res));
 
@@ -112,25 +127,37 @@ export default function FieldPulsePage() {
     };
   }, []);
 
-  const persist = (next: FieldIncident[]) => {
+  const persist = async (next: FieldIncident[]) => {
+    incidentsRef.current = next;
     setIncidents(next);
-    void saveAllIncidents(next);
+    await saveAllIncidents(next);
   };
 
+  // Partition incidents cleanly by active Mission Scale so Personal & National never bleed
+  const visibleIncidents = useMemo(
+    () => incidents.filter((i) => (i.scale || "national") === scale),
+    [incidents, scale]
+  );
+
   const queuedCount = useMemo(
-    () => incidents.filter((i) => i.syncStatus === "queued_offline").length,
-    [incidents]
+    () => visibleIncidents.filter((i) => i.syncStatus === "queued_offline").length,
+    [visibleIncidents]
+  );
+
+  const airGapLockedCount = useMemo(
+    () => visibleIncidents.filter((i) => i.classification === "RESTRICTED_AIRGAP").length,
+    [visibleIncidents]
   );
 
   const telemetry = useMemo(() => {
-    const localCalls = incidents.length;
+    const localCalls = visibleIncidents.length;
     const avgLatency =
       localCalls > 0
         ? Math.round(
-            incidents.reduce((s, i) => s + i.localTriage.latencyMs, 0) / localCalls
+            visibleIncidents.reduce((s, i) => s + i.localTriage.latencyMs, 0) / localCalls
           )
         : 0;
-    const rawBytesSavedOffline = incidents.reduce((sum, i) => {
+    const rawBytesSavedOffline = visibleIncidents.reduce((sum, i) => {
       const textSaved =
         i.localTriage.cloudBytesSent === 0
           ? new Blob([i.title + i.rawNotes]).size * 3
@@ -140,40 +167,65 @@ export default function FieldPulsePage() {
         : 0;
       return sum + textSaved + photoSaved;
     }, 0);
-    const cloudUpgrades = incidents.filter((i) => i.cloudUpgrade?.changed).length;
+    const cloudUpgrades = visibleIncidents.filter((i) => i.cloudUpgrade?.changed).length;
     return { localCalls, avgLatency, rawBytesSavedOffline, cloudUpgrades };
-  }, [incidents]);
+  }, [visibleIncidents]);
+
+  const handleSwitchScale = (nextScale: MissionScale) => {
+    setScale(nextScale);
+    const first = PRESETS_BY_SCALE[nextScale][0];
+    setSector(first.sector);
+    setTitle(first.title);
+    setNotes(first.notes);
+    setAttachedPhoto(null);
+    setSynthesis(null);
+    setBenchRows(null);
+  };
 
   const handleLogIncident = async () => {
     if (!title.trim() || !notes.trim() || isTriaging) return;
     setIsTriaging(true);
     try {
       const effectiveNetwork: NetworkProfile = realOnline ? network : "offline";
-      const effectivePolicy: RoutingPolicy =
-        classification === "RESTRICTED_AIRGAP" ? "force_local" : policy;
       const triage = await triageIncidentHybrid({
+        scale,
         sector,
         title: title.trim(),
         rawNotes: notes.trim(),
+        classification,
         network: effectiveNetwork,
-        policy: effectivePolicy,
+        policy,
         photo: attachedPhoto,
       });
+
+      const currentAll = incidentsRef.current;
+      const latest = currentAll[0];
+      const nextSeq = (latest?.sequence || 0) + 1;
+      const prevHash = latest?.recordHash || "GENESIS-0000000000000000";
       const id = `INC-${Date.now().toString(36).toUpperCase().slice(-5)}`;
       const timestamp = new Date().toISOString();
-      const prevHash = incidents[0]?.recordHash || "GENESIS-0000000000000000";
+
       const recordHash = await computeIncidentRecordHash({
         id,
+        sequence: nextSeq,
         timestamp,
+        scale,
         sector,
         classification,
         title: title.trim(),
         rawNotes: notes.trim(),
+        severity: triage.severity,
+        category: triage.category,
+        immediateActions: triage.immediateActions,
+        photoFileName: attachedPhoto?.fileName,
         prevHash,
       });
+
       const newIncident: FieldIncident = {
         id,
+        sequence: nextSeq,
         timestamp,
+        scale,
         sector,
         title: title.trim(),
         rawNotes: notes.trim(),
@@ -201,7 +253,7 @@ export default function FieldPulsePage() {
             }
           : undefined,
       };
-      persist([newIncident, ...incidents]);
+      await persist([newIncident, ...currentAll]);
       setAttachedPhoto(null);
     } finally {
       setIsTriaging(false);
@@ -213,83 +265,156 @@ export default function FieldPulsePage() {
     setNetwork("offline");
     setSynthesis(null);
     try {
-      const demoPresets = INCIDENT_PRESETS.slice(0, 3);
-      const subPhoto = await generateSampleThermalImage("substation");
-      const flangePhoto = await generateSampleThermalImage("flange");
-      const createdChronological: FieldIncident[] = [];
-      let prevHash = "GENESIS-0000000000000000";
-      for (let idx = 0; idx < demoPresets.length; idx++) {
-        const p = demoPresets[idx];
-        const photo = idx === 0 ? subPhoto : idx === 1 ? flangePhoto : null;
-        const cls: ClassificationLevel = "UNCLASSIFIED_FOUO";
-        const triage = await triageIncidentHybrid({
+      const demoPresets = PRESETS_BY_SCALE[scale].slice(0, 3);
+      const photo1 = await generateSampleThermalImage(
+        scale === "personal" ? "home_panel" : "substation"
+      );
+      const photo2 = await generateSampleThermalImage(
+        scale === "personal" ? "home_gas" : "flange"
+      );
+
+      // Include a 4th RESTRICTED_AIRGAP / PRIVATE record so judges immediately see MAC egress hard-blocking!
+      const macDemo =
+        scale === "personal"
+          ? {
+              sector: "C" as SectorId,
+              title: "Private Family Medical IDs & Home Safe Code (Device Only)",
+              notes:
+                "Private household record: MRN-884120, emergency contact 555-019-2834, family@example.com. Marked PRIVATE — DEVICE ONLY so it NEVER leaves this phone.",
+              classification: "RESTRICTED_AIRGAP" as ClassificationLevel,
+            }
+          : {
+              sector: "D" as SectorId,
+              title: "Sovereign Grid Relay Keys & Substation GPS (Air-Gap Only)",
+              notes:
+                "Restricted command note: BADGE-4402, SCADA IP 10.44.8.21, coords 35.6812, 139.7671. Marked RESTRICTED — AIR-GAP ONLY (0-byte cloud egress).",
+              classification: "RESTRICTED_AIRGAP" as ClassificationLevel,
+            };
+
+      const itemsToCreate: Array<{
+        sector: SectorId;
+        title: string;
+        notes: string;
+        classification: ClassificationLevel;
+        photo: LocalImageTelemetry | null;
+      }> = [
+        ...demoPresets.map((p, idx) => ({
           sector: p.sector,
           title: p.title,
-          rawNotes: p.notes,
+          notes:
+            idx === 0 && scale === "national"
+              ? `${p.notes} Reported by BADGE-2091 at 10.12.4.88.`
+              : idx === 0 && scale === "personal"
+              ? `${p.notes} Contact parent@example.com or 555-014-8821.`
+              : p.notes,
+          classification: "UNCLASSIFIED_FOUO" as ClassificationLevel,
+          photo: idx === 0 ? photo1 : idx === 1 ? photo2 : null,
+        })),
+        { ...macDemo, photo: null },
+      ];
+
+      // Preserve incidents from the OTHER scale so switching modes never destroys user data
+      const otherScaleIncidents = incidentsRef.current.filter(
+        (i) => (i.scale || "national") !== scale
+      );
+      let prevHash = otherScaleIncidents[0]?.recordHash || "GENESIS-0000000000000000";
+      let seq = otherScaleIncidents[0]?.sequence || 0;
+
+      const createdChronological: FieldIncident[] = [];
+      for (let idx = 0; idx < itemsToCreate.length; idx++) {
+        const item = itemsToCreate[idx];
+        const triage = await triageIncidentHybrid({
+          scale,
+          sector: item.sector,
+          title: item.title,
+          rawNotes: item.notes,
+          classification: item.classification,
           network: "offline",
           policy: "adaptive",
-          photo,
+          photo: item.photo,
         });
-        const id = `INC-${p.sector}${Math.floor(100 + Math.random() * 899)}`;
+        seq += 1;
+        const id = `INC-${item.sector}${Math.floor(100 + Math.random() * 899)}`;
         const timestamp = new Date(Date.now() + idx * 1000).toISOString();
         const recordHash = await computeIncidentRecordHash({
           id,
+          sequence: seq,
           timestamp,
-          sector: p.sector,
-          classification: cls,
-          title: p.title,
-          rawNotes: p.notes,
+          scale,
+          sector: item.sector,
+          classification: item.classification,
+          title: item.title,
+          rawNotes: item.notes,
+          severity: triage.severity,
+          category: triage.category,
+          immediateActions: triage.immediateActions,
+          photoFileName: item.photo?.fileName,
           prevHash,
         });
         createdChronological.push({
           id,
+          sequence: seq,
           timestamp,
-          sector: p.sector,
-          title: p.title,
-          rawNotes: p.notes,
-          classification: cls,
+          scale,
+          sector: item.sector,
+          title: item.title,
+          rawNotes: item.notes,
+          classification: item.classification,
           prevHash,
           recordHash,
           networkAtCapture: "offline",
           localTriage: triage,
           checkedActions: triage.immediateActions.map(() => false),
-          syncStatus: "queued_offline",
-          photo: photo
+          syncStatus:
+            item.classification === "RESTRICTED_AIRGAP" ? "airgap_locked" : "queued_offline",
+          photo: item.photo
             ? {
-                fileName: photo.fileName,
-                originalBytes: photo.originalBytes,
-                compressedBytes: photo.compressedBytes,
-                bandwidthSavedPct: photo.bandwidthSavedPct,
-                hotspotPct: photo.hotspotPct,
-                estimatedPeakTempC: photo.estimatedPeakTempC,
-                previewDataUrl: photo.previewDataUrl,
+                fileName: item.photo.fileName,
+                originalBytes: item.photo.originalBytes,
+                compressedBytes: item.photo.compressedBytes,
+                bandwidthSavedPct: item.photo.bandwidthSavedPct,
+                hotspotPct: item.photo.hotspotPct,
+                estimatedPeakTempC: item.photo.estimatedPeakTempC,
+                previewDataUrl: item.photo.previewDataUrl,
               }
             : undefined,
         });
         prevHash = recordHash;
       }
-      persist([...createdChronological].reverse());
+
+      await persist([...createdChronological.reverse(), ...otherScaleIncidents]);
     } finally {
       setIsTriaging(false);
     }
   };
 
   const handleCloudReconcile = async () => {
-    if (incidents.length === 0 || isReconciling) return;
+    if (visibleIncidents.length === 0 || isReconciling) return;
+    if (!realOnline) {
+      setAirGapStatus(
+        "Browser is physically OFFLINE (navigator.onLine = false). Connect to Wi-Fi/cellular or use AES-256-GCM Air-Gap Export."
+      );
+      return;
+    }
     setIsReconciling(true);
     setNetwork("online");
     try {
-      const { synthesis: syn, upgradesById } = await reconcileQueueInCloud(incidents);
-      const updated = incidents.map((inc) =>
-        inc.classification === "RESTRICTED_AIRGAP"
-          ? { ...inc, syncStatus: "airgap_locked" as const }
-          : {
-              ...inc,
-              syncStatus: "synced_cloud" as const,
-              cloudUpgrade: upgradesById[inc.id] || inc.cloudUpgrade,
-            }
+      const { synthesis: syn, upgradesById } = await reconcileQueueInCloud(
+        incidentsRef.current,
+        scale
       );
-      persist(updated);
+      const updated = incidentsRef.current.map((inc) => {
+        if ((inc.scale || "national") !== scale) return inc;
+        if (inc.classification === "RESTRICTED_AIRGAP") {
+          return { ...inc, syncStatus: "airgap_locked" as const };
+        }
+        return {
+          ...inc,
+          syncStatus: "synced_cloud" as const,
+          cloudUpgrade: upgradesById[inc.id] || inc.cloudUpgrade,
+        };
+      });
+      await persist(updated);
       setSynthesis(syn);
     } finally {
       setIsReconciling(false);
@@ -297,23 +422,35 @@ export default function FieldPulsePage() {
   };
 
   const handleVerifyLedger = async () => {
-    if (incidents.length === 0) return;
-    const res = await verifyAuditLedgerChain(incidents);
+    if (incidentsRef.current.length === 0) return;
+    const res = await verifyAuditLedgerChain(incidentsRef.current);
     setAirGapStatus(
       res.valid
-        ? `CHAIN-OF-CUSTODY VERIFIED: All ${res.checked} SHA-256 hash-chained records intact (0 tampering).`
-        : `TAMPER ALERT: Hash chain broken at ${res.brokenId}!`
+        ? `CHAIN-OF-CUSTODY VERIFIED: All ${res.checked} canonical SHA-256 records (text + severity + checklist + classification) intact.`
+        : `TAMPER ALERT at ${res.brokenId}: ${res.reason}`
     );
   };
 
-  const handleEmergencyZeroize = () => {
-    persist([]);
+  const handleEmergencyZeroize = async () => {
+    if (
+      typeof window !== "undefined" &&
+      !window.confirm(
+        "EMERGENCY ZEROIZE: Permanently wipe IndexedDB, localStorage, cached photos, form inputs, and passphrase from this terminal?"
+      )
+    ) {
+      return;
+    }
+    await zeroizeAllStorage();
+    incidentsRef.current = [];
+    setIncidents([]);
     setSynthesis(null);
     setBenchRows(null);
     setAttachedPhoto(null);
+    setTitle("");
+    setNotes("");
     setAirGapPin("");
     setAirGapStatus(
-      "EMERGENCY ZEROIZE EXECUTED: IndexedDB, localStorage, cached FLIR frames & PIN wiped from terminal."
+      "EMERGENCY ZEROIZE COMPLETE: IndexedDB database deleted, localStorage key removed, form & RAM wiped."
     );
   };
 
@@ -321,10 +458,12 @@ export default function FieldPulsePage() {
     setIsBenchmarking(true);
     try {
       const rows = await runFourModeBenchmark({
+        scale,
         sector,
-        title: title.trim() || INCIDENT_PRESETS[0].title,
-        rawNotes: notes.trim() || INCIDENT_PRESETS[0].notes,
-        network,
+        title: title.trim() || activePresets[0].title,
+        rawNotes: notes.trim() || activePresets[0].notes,
+        classification,
+        network: realOnline ? network : "offline",
         photo: attachedPhoto,
       });
       setBenchRows(rows);
@@ -334,13 +473,13 @@ export default function FieldPulsePage() {
   };
 
   const toggleAction = (incId: string, idx: number) => {
-    const next = incidents.map((inc) => {
+    const next = incidentsRef.current.map((inc) => {
       if (inc.id !== incId) return inc;
       const checked = [...inc.checkedActions];
       checked[idx] = !checked[idx];
       return { ...inc, checkedActions: checked };
     });
-    persist(next);
+    void persist(next);
   };
 
   const handleVoiceDictation = () => {
@@ -359,7 +498,7 @@ export default function FieldPulsePage() {
       ).webkitSpeechRecognition;
     if (!SpeechRec) {
       setNotes((prev) =>
-        `${prev}\n[Voice API unavailable in this browser — type or pick a field preset above.]`
+        `${prev}\n[Voice API unavailable in this browser — type or pick a preset above.]`
       );
       return;
     }
@@ -380,22 +519,24 @@ export default function FieldPulsePage() {
 
   const handlePhotoUpload = async (e: React.ChangeEvent<HTMLInputElement>) => {
     const file = e.target.files?.[0];
+    e.target.value = "";
     if (!file) return;
+    setPhotoError(null);
     try {
       const res = await analyzeUploadedFieldPhoto(file);
       setAttachedPhoto(res);
-    } catch {
-      // ignore invalid image
+    } catch (err) {
+      setPhotoError(err instanceof Error ? err.message : "Could not process selected image.");
     }
   };
 
   const handleExportAirGap = async () => {
-    if (incidents.length === 0 || !airGapPin.trim()) return;
+    if (incidentsRef.current.length === 0) return;
     try {
       const bundle = await createEncryptedAirGapBundle(
-        incidents,
+        incidentsRef.current,
         synthesis,
-        airGapPin.trim()
+        airGapPin
       );
       const blob = new Blob([JSON.stringify(bundle, null, 2)], {
         type: "application/json",
@@ -403,63 +544,82 @@ export default function FieldPulsePage() {
       const url = URL.createObjectURL(blob);
       const a = document.createElement("a");
       a.href = url;
-      a.download = `fieldpulse-airgap-${Date.now().toString(36)}.enc.json`;
+      a.download = `fieldpulse-airgap-${scale}-${Date.now().toString(36)}.enc.json`;
       a.click();
       URL.revokeObjectURL(url);
       setAirGapStatus(
-        `Exported AES-256-GCM bundle (${bundle.incidentCount} logs) · SHA-256: ${bundle.sha256Integrity.slice(0, 16)}... (Transfer via USB / AirDrop / LAN with zero internet)`
+        `Exported AES-256-GCM + AAD bundle (${bundle.incidentCount} logs, PBKDF2-600K) · SHA-256: ${bundle.sha256Integrity.slice(0, 16)}...`
       );
     } catch (err) {
       setAirGapStatus(
-        `Encryption failed: ${err instanceof Error ? err.message : "Web Crypto error"}`
+        `Export blocked: ${err instanceof Error ? err.message : "Passphrase required"}`
       );
     }
   };
 
   const handleImportAirGap = async (e: React.ChangeEvent<HTMLInputElement>) => {
     const file = e.target.files?.[0];
+    e.target.value = "";
     if (!file) return;
+    if (
+      incidentsRef.current.length > 0 &&
+      typeof window !== "undefined" &&
+      !window.confirm("Importing an air-gap bundle will replace current local logs. Continue?")
+    ) {
+      return;
+    }
     try {
       const text = await file.text();
-      const res = await decryptAndVerifyAirGapBundle(text, airGapPin.trim());
-      persist(res.incidents);
+      const res = await decryptAndVerifyAirGapBundle(text, airGapPin);
+      await persist(res.incidents);
       if (res.synthesis) setSynthesis(res.synthesis);
       setAirGapStatus(
-        `VERIFIED & DECRYPTED (${res.incidents.length} logs) · SHA-256 OK: ${res.verifiedHash.slice(0, 16)}... (No tampering detected)`
+        `VERIFIED & DECRYPTED (${res.incidents.length} logs) · Outer SHA-256 + AES-GCM AAD + Inner Ledger Chain ALL VALID!`
       );
     } catch (err) {
       setAirGapStatus(
-        `BLOCKED: ${err instanceof Error ? err.message : "Wrong PIN or tampered file"}`
+        `BLOCKED: ${err instanceof Error ? err.message : "Wrong passphrase or tampered file"}`
       );
     }
   };
 
   const exportReport = (fmt: "md" | "json") => {
+    const isPersonal = scale === "personal";
     const payload =
       fmt === "json"
         ? JSON.stringify(
-            { exportedAt: new Date().toISOString(), synthesis, incidents, benchRows },
+            {
+              exportedAt: new Date().toISOString(),
+              scale,
+              synthesis,
+              incidents: visibleIncidents,
+              benchRows,
+            },
             null,
             2
           )
         : [
-            `# FieldPulse Hybrid — ICS-214 Dispatch Report`,
+            isPersonal
+              ? `# FieldPulse Hybrid — Family Emergency Safety Packet`
+              : `# FieldPulse Hybrid — ICS-214 Sovereign Dispatch Report`,
             `Exported: ${new Date().toISOString()}`,
-            `App Check: ${appCheck.provider} (${appCheck.tokenIssued ? "Verified" : "Zero-Config Local"})`,
+            `App Check: ${appCheck.provider} (${appCheck.tokenIssued ? "Live Verified" : "Zero-Config Local"})`,
             "",
             synthesis
-              ? `## Cloud Systemic Synthesis (${synthesis.overallSiteRisk})\n**${synthesis.headline}**\n\n${synthesis.rootCauseHypothesis}\n\n### Dispatch Order\n${synthesis.dispatchOrder.join("\n")}\n`
-              : `## Status\nOffline queue (${queuedCount} pending cloud reconciliation).\n`,
-            `## Field Incidents (${incidents.length})`,
-            ...incidents.map(
+              ? `## Cloud Synthesis (${synthesis.overallSiteRisk})\n**${synthesis.headline}**\n\n${synthesis.rootCauseHypothesis}\n\n### Action Priority Order\n${synthesis.dispatchOrder.join("\n")}\n`
+              : `## Status\nOffline queue (${queuedCount} pending cloud sync, ${airGapLockedCount} air-gap locked).\n`,
+            `## Logged Reports (${visibleIncidents.length})`,
+            ...visibleIncidents.map(
               (i) =>
-                `- **${i.id} [Sector ${i.sector}] ${i.title}** — Local: ${i.localTriage.severity} (${i.localTriage.confidence}%)${
+                `- **${i.id} [${activeSectors[i.sector].name}] ${i.title}** [${i.classification}] — Local: ${i.localTriage.severity} (${i.localTriage.confidence}%)${
                   i.photo
-                    ? ` · Photo: ${i.photo.fileName} (${i.photo.bandwidthSavedPct}% BW saved, est ${i.photo.estimatedPeakTempC}°C)`
+                    ? ` · Photo: ${i.photo.fileName} (${i.photo.bandwidthSavedPct}% BW saved)`
                     : ""
                 }${
                   i.cloudUpgrade
                     ? ` → Cloud: ${i.cloudUpgrade.revisedSeverity} (${i.cloudUpgrade.revisedConfidence}%) | ${i.cloudUpgrade.deltaSummary}`
+                    : i.syncStatus === "airgap_locked"
+                    ? " (AIR-GAP LOCKED — 0 B CLOUD)"
                     : " (Queued Offline)"
                 }`
             ),
@@ -471,14 +631,15 @@ export default function FieldPulsePage() {
     const url = URL.createObjectURL(blob);
     const a = document.createElement("a");
     a.href = url;
-    a.download = `fieldpulse-ics214-${Date.now().toString(36)}.${fmt}`;
+    a.download = `fieldpulse-${isPersonal ? "family-packet" : "ics214"}-${Date.now().toString(36)}.${fmt}`;
     a.click();
     URL.revokeObjectURL(url);
   };
 
-  const step1Done = incidents.length > 0;
-  const step2Done = Boolean(synthesis);
+  const step1Done = visibleIncidents.length > 0;
+  const step2Done = Boolean(synthesis && synthesis.scale === scale);
   const step3Done = Boolean(benchRows);
+  const isPersonal = scale === "personal";
 
   return (
     <div className="app-shell">
@@ -488,60 +649,133 @@ export default function FieldPulsePage() {
           <div>
             <h1>FieldPulse Hybrid</h1>
             <p>
-              Offline-First Field Triage &amp; Speculative Cloud Reconciliation · Firebase AI Logic + App Check
+              Dual-Scale Offline-First AI: Personal Emergency ↔ Sovereign Infrastructure · Firebase AI Logic + App Check
             </p>
           </div>
         </div>
 
         <div className="controls-row">
+          <div className="segmented" role="group" aria-label="Mission Scale">
+            <button
+              className={scale === "personal" ? "active-online" : ""}
+              onClick={() => handleSwitchScale("personal")}
+            >
+              Personal / Family
+            </button>
+            <button
+              className={scale === "national" ? "active-2g" : ""}
+              onClick={() => handleSwitchScale("national")}
+            >
+              National / Sovereign
+            </button>
+          </div>
+
           <div className="segmented" role="group" aria-label="Network Profile Simulator">
             <button
               className={network === "offline" ? "active-offline" : ""}
               onClick={() => setNetwork("offline")}
             >
-              Offline (Dead Zone)
+              Offline (0 Bars)
             </button>
             <button
               className={network === "2g" ? "active-2g" : ""}
               onClick={() => setNetwork("2g")}
             >
-              2G Spotty
+              2G Text-Only
             </button>
             <button
               className={network === "online" ? "active-online" : ""}
               onClick={() => setNetwork("online")}
             >
-              Online (4G / Wi-Fi)
+              Online (4G/Wi-Fi)
             </button>
           </div>
 
-          <span className={appCheck.tokenIssued ? "pill ok" : "pill info"}>
-            App Check: {appCheck.provider}
-          </span>
+          <button
+            className="btn"
+            style={{ padding: "6px 10px", fontSize: 11.5 }}
+            onClick={() => setShowOfflineGuide((v) => !v)}
+          >
+            {showOfflineGuide ? "Close Offline Guide" : "Offline Setup Guide"}
+          </button>
 
           <button
             className="btn btn-cloud"
-            disabled={incidents.length === 0 || isReconciling}
+            disabled={visibleIncidents.length === 0 || isReconciling}
             onClick={handleCloudReconcile}
           >
             {isReconciling
-              ? "Reconciling in Cloud..."
+              ? "Reconciling..."
               : `Reconnect & Cloud Reconcile (${queuedCount} queued)`}
           </button>
         </div>
       </header>
 
+      {showOfflineGuide && (
+        <section
+          className="panel"
+          style={{
+            marginBottom: 14,
+            borderColor: "rgba(34, 211, 238, 0.55)",
+            background: "rgba(11, 20, 38, 0.96)",
+          }}
+        >
+          <div className="panel-title">
+            <span>Offline Quick-Start Guide (EN / JA) — Instant Offline &amp; Chrome Gemini Nano Setup</span>
+            <button
+              className="btn"
+              style={{ padding: "3px 9px", fontSize: 11 }}
+              onClick={() => setShowOfflineGuide(false)}
+            >
+              Close
+            </button>
+          </div>
+          <div
+            style={{
+              display: "grid",
+              gridTemplateColumns: "repeat(auto-fit, minmax(260px, 1fr))",
+              gap: 12,
+              fontSize: 12,
+            }}
+          >
+            <div className="code-block" style={{ color: "#e2e8f0" }}>
+              <strong>1. Zero-Setup Offline Mode (10 Seconds / 設定不要)</strong>
+              {"\n"}• Open this page once, then turn on Airplane Mode (or click Offline 0 Bars).
+              {"\n"}• Switch between Personal / Family &amp; National / Sovereign anytime.
+              {"\n"}• Local triage, 99% photo compression, &amp; AES-256-GCM .enc.json work at 0 KB.
+              {"\n"}※ 機内モードでも0 KB通信のまま即利用できます。
+            </div>
+            <div className="code-block" style={{ color: "#a5f3fc" }}>
+              <strong>2. Unlock Full Chrome Gemini Nano (Local AI / 最高性能)</strong>
+              {"\n"}1) Open chrome://flags in Chrome 138+
+              {"\n"}2) #optimization-guide-on-device-model → Enabled BypassPerfRequirement
+              {"\n"}3) #prompt-api-for-gemini-nano → Enabled, then restart Chrome
+              {"\n"}4) chrome://components → Update &quot;Optimization Guide On Device Model&quot;
+            </div>
+            <div className="code-block" style={{ color: "#6ee7b7" }}>
+              <strong>3. 100% Air-Gapped Local PC Run (完全オフライン起動)</strong>
+              {"\n"}git clone https://github.com/JY4844/fieldpulse-hybrid.git
+              {"\n"}cd fieldpulse-hybrid &amp;&amp; npm install &amp;&amp; npm run build
+              {"\n"}npx serve out
+              {"\n"}• Transfer encrypted .enc.json bundles via USB/LAN with zero internet.
+            </div>
+          </div>
+        </section>
+      )}
+
       <div className="walkthrough-bar">
         <div style={{ display: "flex", flexWrap: "wrap", gap: 8, alignItems: "center" }}>
-          <strong style={{ color: "#67e8f9" }}>Judge 3-Step Walkthrough:</strong>
+          <strong style={{ color: "#67e8f9" }}>
+            {isPersonal ? "Personal Mode 3-Step Demo:" : "Sovereign Mode 3-Step Demo:"}
+          </strong>
           <span className={`step-chip ${step1Done ? "done" : ""}`}>
-            {step1Done ? "✓" : "1."} Load 3 Offline Incidents + FLIR Photos (0 KB Cloud)
+            {step1Done ? "✓" : "1."} Load 3 Offline + 1 Air-Gap Locked Report (0 KB Cloud)
           </span>
           <span className={`step-chip ${step2Done ? "done" : ""}`}>
-            {step2Done ? "✓" : "2."} Reconnect &amp; Discover Hidden Cascade in Cloud
+            {step2Done ? "✓" : "2."} Reconnect &amp; Discover Hidden Cascade (MAC Enforced)
           </span>
           <span className={`step-chip ${step3Done ? "done" : ""}`}>
-            {step3Done ? "✓" : "3."} Run 4-Mode Hybrid Routing Benchmark
+            {step3Done ? "✓" : "3."} Run Real 4-Mode Hybrid Routing Benchmark
           </span>
         </div>
         <button
@@ -568,16 +802,16 @@ export default function FieldPulsePage() {
                   : "#34d399",
             }}
           >
-            {network === "offline" ? "0 BARS" : network === "2g" ? "2G EDGE" : "4G / WI-FI"}
+            {network === "offline" ? "0 BARS" : network === "2g" ? "2G TEXT" : "4G / WI-FI"}
           </div>
           <div className="stat-sub">Browser: {realOnline ? "navigator.onLine" : "Offline"}</div>
         </div>
         <div className="stat-card">
           <div className="stat-label">IndexedDB Outbox</div>
           <div className="stat-value" style={{ color: queuedCount > 0 ? "#fbbf24" : "#34d399" }}>
-            {queuedCount} Pending
+            {queuedCount} Queued
           </div>
-          <div className="stat-sub">{incidents.length} persisted offline logs</div>
+          <div className="stat-sub">{airGapLockedCount} MAC air-gap locked</div>
         </div>
         <div className="stat-card">
           <div className="stat-label">Avg Local Triage</div>
@@ -594,7 +828,7 @@ export default function FieldPulsePage() {
           >
             {telemetry.cloudUpgrades} Upgraded
           </div>
-          <div className="stat-sub">Cross-sector severity diffs</div>
+          <div className="stat-sub">Cross-zone severity diffs</div>
         </div>
         <div className="stat-card">
           <div className="stat-label">Bandwidth Saved</div>
@@ -603,27 +837,27 @@ export default function FieldPulsePage() {
               ? `${(telemetry.rawBytesSavedOffline / 1024 / 1024).toFixed(2)} MB`
               : `${(telemetry.rawBytesSavedOffline / 1024).toFixed(1)} KB`}
           </div>
-          <div className="stat-sub">Local triage + FLIR edge compression</div>
+          <div className="stat-sub">Local triage + edge compression</div>
         </div>
       </section>
 
       <main className="main-grid">
-        {/* LEFT COLUMN: FIELD CAPTURE */}
+        {/* LEFT COLUMN: CAPTURE */}
         <section className="panel">
           <div className="panel-title">
-            <span>1. Field Incident Capture</span>
+            <span>{isPersonal ? "1. Personal / Home Log Capture" : "1. Field Incident Capture"}</span>
             <button
               className="btn"
               style={{ padding: "4px 9px", fontSize: 11.5 }}
               onClick={handleRunCascadeDemo}
               disabled={isTriaging}
             >
-              Load 3-Sector Demo
+              {isPersonal ? "Load Home Quake Demo" : "Load 3-Sector Demo"}
             </button>
           </div>
 
           <div className="preset-grid">
-            {INCIDENT_PRESETS.map((p) => (
+            {activePresets.map((p) => (
               <button
                 key={p.id}
                 className="preset-btn"
@@ -638,25 +872,31 @@ export default function FieldPulsePage() {
             ))}
           </div>
 
-          <label className="field-label">Facility Sector (or click Sector Map)</label>
+          <label className="field-label">
+            {isPersonal ? "Home / Family Zone (or click Map)" : "Facility Sector (or click Sector Map)"}
+          </label>
           <select
             className="select"
             value={sector}
             onChange={(e) => setSector(e.target.value as SectorId)}
           >
-            {(Object.keys(SECTORS) as SectorId[]).map((sid) => (
+            {(Object.keys(activeSectors) as SectorId[]).map((sid) => (
               <option key={sid} value={sid}>
-                {SECTORS[sid].name} — {SECTORS[sid].subtitle}
+                {activeSectors[sid].name} — {activeSectors[sid].subtitle}
               </option>
             ))}
           </select>
 
-          <label className="field-label">Incident Headline</label>
+          <label className="field-label">Headline</label>
           <input
             className="input"
             value={title}
             onChange={(e) => setTitle(e.target.value)}
-            placeholder="e.g., Transformer T-2 Thermal Spike"
+            placeholder={
+              isPersonal
+                ? "e.g., Basement Water Leak Near Breaker"
+                : "e.g., Transformer T-2 Thermal Spike"
+            }
           />
 
           <div
@@ -668,7 +908,7 @@ export default function FieldPulsePage() {
             }}
           >
             <label className="field-label" style={{ marginBottom: 0 }}>
-              Field Observations / Sensor Readings
+              {isPersonal ? "Observations / Family Notes" : "Field Observations / Sensor Readings"}
             </label>
             <button
               className="btn"
@@ -682,23 +922,31 @@ export default function FieldPulsePage() {
             className="textarea"
             value={notes}
             onChange={(e) => setNotes(e.target.value)}
-            placeholder="Describe temperature, pressure, odors, alarms..."
+            placeholder="Describe what you see, smell, hear, or measured..."
           />
 
           <div style={{ marginBottom: 10 }}>
-            <div className="field-label">Multimodal Field Photo (Local Edge Compression)</div>
+            <div className="field-label">Photo Attachment (99% Local Edge Compression)</div>
             <div style={{ display: "flex", flexWrap: "wrap", gap: 6, marginBottom: 8 }}>
               <button
                 className="preset-btn"
-                onClick={() => void generateSampleThermalImage("substation").then(setAttachedPhoto)}
+                onClick={() =>
+                  void generateSampleThermalImage(
+                    isPersonal ? "home_panel" : "substation"
+                  ).then(setAttachedPhoto)
+                }
               >
-                + Sample FLIR (T-2 94°C)
+                {isPersonal ? "+ Sample Photo (Breaker)" : "+ Sample FLIR (T-2 94°C)"}
               </button>
               <button
                 className="preset-btn"
-                onClick={() => void generateSampleThermalImage("flange").then(setAttachedPhoto)}
+                onClick={() =>
+                  void generateSampleThermalImage(isPersonal ? "home_gas" : "flange").then(
+                    setAttachedPhoto
+                  )
+                }
               >
-                + Sample FLIR (Flange B-04)
+                {isPersonal ? "+ Sample Photo (Gas Valve)" : "+ Sample FLIR (Flange B-04)"}
               </button>
               <label className="preset-btn" style={{ cursor: "pointer" }}>
                 + Upload Photo
@@ -710,6 +958,9 @@ export default function FieldPulsePage() {
                 />
               </label>
             </div>
+            {photoError && (
+              <div style={{ fontSize: 11, color: "#fda4af", marginBottom: 6 }}>{photoError}</div>
+            )}
             {attachedPhoto && (
               <div className="photo-preview-box">
                 <img src={attachedPhoto.previewDataUrl} alt={attachedPhoto.fileName} />
@@ -720,8 +971,7 @@ export default function FieldPulsePage() {
                     {attachedPhoto.bandwidthSavedPct}%)
                   </div>
                   <div style={{ color: "#fcd34d" }}>
-                    Local Hotspot: {attachedPhoto.hotspotPct}% · Est Peak{" "}
-                    {attachedPhoto.estimatedPeakTempC}°C
+                    Local ROI: {attachedPhoto.hotspotPct}% · Est {attachedPhoto.estimatedPeakTempC}°C
                   </div>
                 </div>
                 <button
@@ -735,17 +985,21 @@ export default function FieldPulsePage() {
             )}
           </div>
 
-          <label className="field-label">Security Classification (MAC Egress Policy)</label>
+          <label className="field-label">Security Classification (Fail-Closed MAC Policy)</label>
           <select
             className="select"
             value={classification}
             onChange={(e) => setClassification(e.target.value as ClassificationLevel)}
           >
             <option value="UNCLASSIFIED_FOUO">
-              UNCLASSIFIED // FOUO (Sanitized Cloud Sync Allowed)
+              {isPersonal
+                ? "STANDARD // SANITIZED (Cloud Sync Allowed)"
+                : "UNCLASSIFIED // FOUO (Sanitized Cloud Sync Allowed)"}
             </option>
             <option value="RESTRICTED_AIRGAP">
-              RESTRICTED — AIR-GAP ONLY (Hard-Blocked from Cloud)
+              {isPersonal
+                ? "PRIVATE — DEVICE ONLY (Hard-Blocked from Cloud)"
+                : "RESTRICTED — AIR-GAP ONLY (Hard-Blocked from Cloud)"}
             </option>
           </select>
 
@@ -755,9 +1009,10 @@ export default function FieldPulsePage() {
             value={policy}
             onChange={(e) => setPolicy(e.target.value as RoutingPolicy)}
           >
-            <option value="adaptive">Auto (Connectivity-Adaptive: On-Device First)</option>
+            <option value="adaptive">PREFER_ON_DEVICE (Auto Hybrid Default)</option>
             <option value="force_local">ONLY_ON_DEVICE (Strict Zero-Cloud)</option>
-            <option value="force_cloud">ONLY_IN_CLOUD (Requires Online + App Check)</option>
+            <option value="prefer_cloud">PREFER_IN_CLOUD (Cloud First + Offline Fallback)</option>
+            <option value="force_cloud">ONLY_IN_CLOUD (Strict Cloud — Fails Offline)</option>
           </select>
 
           <button
@@ -768,37 +1023,30 @@ export default function FieldPulsePage() {
           >
             {isTriaging
               ? "Running On-Device Hybrid Triage..."
+              : classification === "RESTRICTED_AIRGAP"
+              ? "Triage Locally (AIR-GAP LOCKED · 0 KB)"
               : network === "offline"
               ? "Triage Locally (0 KB Cloud) & Queue"
               : "Log & Run Hybrid Triage"}
           </button>
-
-          {incidents.length > 0 && (
-            <button
-              className="btn"
-              style={{ width: "100%", marginTop: 8, fontSize: 11.5 }}
-              onClick={() => {
-                persist([]);
-                setSynthesis(null);
-              }}
-            >
-              Clear Field Log &amp; Reset Outbox
-            </button>
-          )}
         </section>
 
-        {/* CENTER COLUMN: FACILITY MAP & TRIAGE STREAM */}
+        {/* CENTER COLUMN: INTERACTIVE MAP & STREAM */}
         <section className="panel">
           <div className="panel-title">
-            <span>2. Interactive Facility Sector Map &amp; Triage Stream</span>
-            <span className="pill">{incidents.length} Logged</span>
+            <span>
+              {isPersonal
+                ? "2. Interactive Home & Family Safety Map"
+                : "2. Interactive Facility Sector Map & Triage Stream"}
+            </span>
+            <span className="pill">{visibleIncidents.length} Logged</span>
           </div>
 
           <div className="map-box">
             <svg viewBox="0 0 440 285" style={{ width: "100%", height: "auto", display: "block" }}>
-              {(Object.keys(SECTORS) as SectorId[]).map((sid) => {
-                const s = SECTORS[sid];
-                const sectorIncidents = incidents.filter((i) => i.sector === sid);
+              {(Object.keys(activeSectors) as SectorId[]).map((sid) => {
+                const s = activeSectors[sid];
+                const sectorIncidents = visibleIncidents.filter((i) => i.sector === sid);
                 const topSev =
                   sectorIncidents[0]?.cloudUpgrade?.revisedSeverity ||
                   sectorIncidents[0]?.localTriage.severity;
@@ -806,11 +1054,7 @@ export default function FieldPulsePage() {
                 const boxY = sid === "A" || sid === "B" ? 16 : 150;
                 const isSelected = sector === sid;
                 return (
-                  <g
-                    key={sid}
-                    onClick={() => setSector(sid)}
-                    style={{ cursor: "pointer" }}
-                  >
+                  <g key={sid} onClick={() => setSector(sid)} style={{ cursor: "pointer" }}>
                     <rect
                       x={boxX}
                       y={boxY}
@@ -843,7 +1087,7 @@ export default function FieldPulsePage() {
                             fontSize="9"
                             fontWeight="600"
                           >
-                            {sev.slice(0, 2)}
+                            {inc.classification === "RESTRICTED_AIRGAP" ? "LOCK" : sev.slice(0, 2)}
                           </text>
                         </g>
                       );
@@ -852,46 +1096,48 @@ export default function FieldPulsePage() {
                 );
               })}
 
-              {synthesis?.correlatedPairs.map((pair, idx) => {
-                const from = SECTORS[pair.fromSector];
-                const to = SECTORS[pair.toSector];
-                const midX = (from.x + to.x) / 2;
-                const midY = (from.y + to.y) / 2 - 22;
-                return (
-                  <g key={idx}>
-                    <path
-                      d={`M ${from.x} ${from.y} Q ${midX} ${midY} ${to.x} ${to.y}`}
-                      fill="none"
-                      stroke={severityColor(pair.severity)}
-                      strokeWidth={2.5}
-                      strokeDasharray="6 4"
-                    />
-                    <rect
-                      x={midX - 78}
-                      y={midY - 12}
-                      width={156}
-                      height={18}
-                      rx={6}
-                      fill="#090f1d"
-                      stroke={severityColor(pair.severity)}
-                    />
-                    <text
-                      x={midX}
-                      y={midY}
-                      textAnchor="middle"
-                      fill="#fda4af"
-                      fontSize="9.5"
-                      fontWeight="700"
-                    >
-                      {pair.linkLabel.slice(0, 27)}
-                    </text>
-                  </g>
-                );
-              })}
+              {synthesis &&
+                synthesis.scale === scale &&
+                synthesis.correlatedPairs.map((pair, idx) => {
+                  const from = activeSectors[pair.fromSector];
+                  const to = activeSectors[pair.toSector];
+                  const midX = (from.x + to.x) / 2;
+                  const midY = (from.y + to.y) / 2 - 22;
+                  return (
+                    <g key={idx}>
+                      <path
+                        d={`M ${from.x} ${from.y} Q ${midX} ${midY} ${to.x} ${to.y}`}
+                        fill="none"
+                        stroke={severityColor(pair.severity)}
+                        strokeWidth={2.5}
+                        strokeDasharray="6 4"
+                      />
+                      <rect
+                        x={midX - 80}
+                        y={midY - 12}
+                        width={160}
+                        height={18}
+                        rx={6}
+                        fill="#090f1d"
+                        stroke={severityColor(pair.severity)}
+                      />
+                      <text
+                        x={midX}
+                        y={midY}
+                        textAnchor="middle"
+                        fill="#fda4af"
+                        fontSize="9.5"
+                        fontWeight="700"
+                      >
+                        {pair.linkLabel.slice(0, 28)}
+                      </text>
+                    </g>
+                  );
+                })}
             </svg>
           </div>
 
-          {incidents.length === 0 ? (
+          {visibleIncidents.length === 0 ? (
             <div
               style={{
                 textAlign: "center",
@@ -900,13 +1146,13 @@ export default function FieldPulsePage() {
                 fontSize: 13,
               }}
             >
-              No field reports yet. Click <strong>Start Step 1 Demo</strong> above to load 3
-              multi-sector offline incidents with FLIR thermal images (0 KB cloud traffic), then
-              click <strong>Reconnect &amp; Cloud Reconcile</strong> to see Cloud Gemini uncover the
-              hidden cascade.
+              No {isPersonal ? "personal/family" : "sovereign/infrastructure"} reports yet. Click{" "}
+              <strong>Start Step 1 Demo</strong> above to load 3 offline incidents + 1 MAC air-gap
+              locked record (0 KB cloud traffic), then click{" "}
+              <strong>Reconnect &amp; Cloud Reconcile</strong>.
             </div>
           ) : (
-            incidents.map((inc) => {
+            visibleIncidents.map((inc) => {
               const effectiveSev =
                 inc.cloudUpgrade?.revisedSeverity || inc.localTriage.severity;
               return (
@@ -920,11 +1166,11 @@ export default function FieldPulsePage() {
                         [{inc.id}] {inc.title}
                       </div>
                       <div className="incident-meta">
-                        Sector {inc.sector} ({SECTORS[inc.sector].subtitle}) · Captured:{" "}
+                        {activeSectors[inc.sector].name} ({activeSectors[inc.sector].subtitle}) ·{" "}
                         {inc.networkAtCapture.toUpperCase()} · {inc.localTriage.latencyMs}ms ·{" "}
                         {inc.localTriage.cloudBytesSent === 0
                           ? "0 KB Cloud"
-                          : `${inc.localTriage.cloudBytesSent} B Cloud`}
+                          : `${(inc.localTriage.cloudBytesSent / 1024).toFixed(1)} KB Cloud`}
                       </div>
                     </div>
                     <div
@@ -946,7 +1192,9 @@ export default function FieldPulsePage() {
                         }
                       >
                         {inc.syncStatus === "airgap_locked"
-                          ? "AIR-GAP LOCKED"
+                          ? isPersonal
+                            ? "PRIVATE · DEVICE ONLY"
+                            : "AIR-GAP LOCKED"
                           : inc.syncStatus === "synced_cloud"
                           ? "Cloud Reconciled"
                           : "Queued Offline"}
@@ -954,12 +1202,12 @@ export default function FieldPulsePage() {
                     </div>
                   </div>
 
-                  {inc.photo && (
+                  {inc.photo && inc.photo.previewDataUrl && (
                     <div className="photo-preview-box" style={{ marginTop: 6 }}>
                       <img src={inc.photo.previewDataUrl} alt={inc.photo.fileName} />
                       <div style={{ fontSize: 11 }}>
                         <div style={{ fontWeight: 700, color: "#e6eefc" }}>
-                          {inc.photo.fileName} (Local Canvas Edge Analysis)
+                          {inc.photo.fileName} (Local Canvas Edge Compression)
                         </div>
                         <div style={{ color: "#6ee7b7" }}>
                           Delta: {(inc.photo.compressedBytes / 1024).toFixed(1)} KB vs{" "}
@@ -967,8 +1215,7 @@ export default function FieldPulsePage() {
                           {inc.photo.bandwidthSavedPct}% saved)
                         </div>
                         <div style={{ color: "#fcd34d" }}>
-                          Hotspot ROI: {inc.photo.hotspotPct}% · Est Peak{" "}
-                          {inc.photo.estimatedPeakTempC}°C
+                          ROI: {inc.photo.hotspotPct}% · Est {inc.photo.estimatedPeakTempC}°C
                         </div>
                       </div>
                     </div>
@@ -976,8 +1223,8 @@ export default function FieldPulsePage() {
 
                   <p style={{ fontSize: 12.5, color: "#cbd5e1" }}>{inc.localTriage.summary}</p>
                   <div style={{ fontSize: 11, color: "#67e8f9", marginTop: 4 }}>
-                    Engine: {inc.localTriage.engineLabel} · Local Confidence:{" "}
-                    {inc.localTriage.confidence}%
+                    Engine: {inc.localTriage.engineLabel} · Confidence: {inc.localTriage.confidence}% ·
+                    SHA-256: {inc.recordHash.slice(0, 12)}…
                   </div>
 
                   <ul className="checklist">
@@ -1017,7 +1264,7 @@ export default function FieldPulsePage() {
                       </strong>
                       <p style={{ marginTop: 4 }}>{inc.cloudUpgrade.deltaSummary}</p>
                       <div style={{ fontSize: 11, color: "#94a3b8", marginTop: 4 }}>
-                        Compliance Ref: {inc.cloudUpgrade.oshaOrIcsRef}
+                        Reference: {inc.cloudUpgrade.oshaOrIcsRef}
                       </div>
                     </div>
                   )}
@@ -1027,15 +1274,17 @@ export default function FieldPulsePage() {
           )}
         </section>
 
-        {/* RIGHT COLUMN: CLOUD SYNTHESIS, 4-MODE BENCHMARK & TELEMETRY */}
+        {/* RIGHT COLUMN: SYNTHESIS, 4-MODE LAB, AIR-GAP CRYPTO & TELEMETRY */}
         <section className="panel">
           <div className="panel-title">
-            <span>3. Cloud Synthesis &amp; 4-Mode Lab</span>
+            <span>
+              {isPersonal ? "3. Family Synthesis & Security" : "3. Cloud Synthesis & Security"}
+            </span>
             <div style={{ display: "flex", gap: 6 }}>
               <button
                 className="btn"
                 style={{ padding: "4px 8px", fontSize: 11 }}
-                disabled={incidents.length === 0}
+                disabled={visibleIncidents.length === 0}
                 onClick={() => exportReport("md")}
               >
                 Export MD
@@ -1043,7 +1292,7 @@ export default function FieldPulsePage() {
               <button
                 className="btn"
                 style={{ padding: "4px 8px", fontSize: 11 }}
-                disabled={incidents.length === 0}
+                disabled={visibleIncidents.length === 0}
                 onClick={() => exportReport("json")}
               >
                 Export JSON
@@ -1051,7 +1300,7 @@ export default function FieldPulsePage() {
             </div>
           </div>
 
-          {synthesis ? (
+          {synthesis && synthesis.scale === scale ? (
             <>
               <div
                 className={`synthesis-banner ${
@@ -1060,13 +1309,15 @@ export default function FieldPulsePage() {
               >
                 <div
                   style={{
+                    display: "flex",
+                    justifyContent: "space-between",
                     fontSize: 11,
                     fontWeight: 700,
-                    letterSpacing: "0.04em",
                     color: "#fda4af",
                   }}
                 >
-                  OVERALL SITE RISK: {synthesis.overallSiteRisk}
+                  <span>OVERALL RISK: {synthesis.overallSiteRisk}</span>
+                  <span>{synthesis.isSimulated ? "DEMO SIMULATOR" : "LIVE FIREBASE CLOUD"}</span>
                 </div>
                 <div style={{ fontSize: 14, fontWeight: 700, marginTop: 4 }}>
                   {synthesis.headline}
@@ -1077,33 +1328,36 @@ export default function FieldPulsePage() {
               </div>
 
               <div style={{ marginBottom: 12 }}>
-                <div className="field-label">Recommended Crew Dispatch Order</div>
+                <div className="field-label">
+                  {isPersonal ? "Recommended Family Action Order" : "Recommended Crew Dispatch Order"}
+                </div>
                 <div className="code-block">{synthesis.dispatchOrder.join("\n")}</div>
               </div>
 
               <div style={{ marginBottom: 14 }}>
-                <div className="field-label">ICS-214 Compliance Summary</div>
+                <div className="field-label">
+                  {isPersonal ? "Family Emergency Summary" : "ICS-214 Compliance & Redaction Summary"}
+                </div>
                 <div className="code-block">
                   {synthesis.ics214Summary}
-                  {"\n"}Compact Delta Uploaded: {(synthesis.payloadBytes / 1024).toFixed(2)} KB ·{" "}
+                  {"\n"}PII/Secrets Redacted Locally: {synthesis.redactedTokenCount} token(s)
+                  {"\n"}MAC Air-Gap Blocked from Cloud: {synthesis.excludedAirGapCount} record(s)
+                  {"\n"}Compact Delta: {(synthesis.payloadBytes / 1024).toFixed(2)} KB ·{" "}
                   {synthesis.latencyMs}ms
-                  {"\n"}Engine: {synthesis.engineLabel}
                 </div>
               </div>
             </>
           ) : (
             <div className="code-block" style={{ marginBottom: 14, color: "#94a3b8" }}>
               Awaiting Cloud Reconciliation.{"\n\n"}
-              1. Click &quot;Start Step 1 Demo&quot; while Offline (Dead Zone).{"\n"}
-              2. Observe 0 KB cloud traffic, local FLIR hotspot detection, &amp; IndexedDB outbox.
-              {"\n"}
-              3. Click &quot;Reconnect &amp; Cloud Reconcile&quot; to fuse compact deltas via
-              Firebase AI Logic (Gemini 2.5 Flash + App Check) and uncover hidden cross-sector
-              cascades.
+              1. Click &quot;Start Step 1 Demo&quot; while Offline (0 BARS).{"\n"}
+              2. Inspect 0 KB local triage, 99% photo compression, &amp; MAC air-gap lock.{"\n"}
+              3. Click &quot;Reconnect &amp; Cloud Reconcile&quot; to fuse sanitized deltas via
+              Firebase AI Logic while air-gap records stay strictly on-device.
             </div>
           )}
 
-          {/* 4-MODE HYBRID ROUTING BENCHMARK */}
+          {/* REAL 4-MODE HYBRID ROUTING BENCHMARK */}
           <div style={{ marginBottom: 14 }}>
             <div
               style={{
@@ -1114,7 +1368,7 @@ export default function FieldPulsePage() {
               }}
             >
               <span className="field-label" style={{ marginBottom: 0 }}>
-                Firebase AI Logic 4-Mode Benchmark ({network.toUpperCase()})
+                Real 4-Mode Hybrid Benchmark ({network.toUpperCase()})
               </span>
               <button
                 className="btn"
@@ -1130,8 +1384,8 @@ export default function FieldPulsePage() {
                 <thead>
                   <tr>
                     <th>InferenceMode</th>
-                    <th>Path</th>
-                    <th>Latency</th>
+                    <th>Result</th>
+                    <th>Time</th>
                     <th>Cloud</th>
                   </tr>
                 </thead>
@@ -1139,7 +1393,18 @@ export default function FieldPulsePage() {
                   {benchRows.map((r) => (
                     <tr key={r.mode}>
                       <td style={{ fontFamily: "monospace", color: "#67e8f9" }}>{r.mode}</td>
-                      <td>{r.status.replace("EXECUTED_", "")}</td>
+                      <td>
+                        {r.status.replace("EXECUTED_", "")}
+                        <div style={{ fontSize: 9.5, color: "#8ea1c2" }}>
+                          {r.engineLabel.includes("Simulator")
+                            ? "Demo Sim"
+                            : r.engineLabel.includes("Live")
+                            ? "Live SDK"
+                            : r.engineLabel.includes("MAC")
+                            ? "MAC Lock"
+                            : "Edge"}
+                        </div>
+                      </td>
                       <td>{r.latencyMs > 0 ? `${r.latencyMs}ms` : "—"}</td>
                       <td>
                         {r.cloudBytesSent === 0
@@ -1152,29 +1417,30 @@ export default function FieldPulsePage() {
               </table>
             ) : (
               <div style={{ fontSize: 11.5, color: "#8ea1c2" }}>
-                Compare ONLY_ON_DEVICE, PREFER_ON_DEVICE, PREFER_IN_CLOUD, and ONLY_IN_CLOUD live
-                under the active network profile.
+                Executes all 4 Firebase AI Logic modes live under the current network &amp; MAC
+                classification policy.
               </div>
             )}
           </div>
 
+          {/* AIR-GAP ENCRYPTED TRANSFER & EMERGENCY ZEROIZE */}
           <div style={{ marginBottom: 14 }}>
             <div className="field-label">
-              Air-Gap Offline File Handoff &amp; Anti-Hacker Defense (AES-256-GCM)
+              Air-Gap File Handoff &amp; Anti-Tamper Defense (AES-256-GCM + PBKDF2-600K)
             </div>
             <input
               className="input"
               type="password"
               value={airGapPin}
               onChange={(e) => setAirGapPin(e.target.value)}
-              placeholder="Field Team Passphrase / PIN"
+              placeholder="Enter 8+ char passphrase (never stored)"
               style={{ marginBottom: 7 }}
             />
             <div style={{ display: "flex", gap: 6, marginBottom: 7 }}>
               <button
                 className="btn"
                 style={{ flex: 1, fontSize: 11 }}
-                disabled={incidents.length === 0 || !airGapPin.trim()}
+                disabled={incidents.length === 0 || airGapPin.trim().length < 8}
                 onClick={handleExportAirGap}
               >
                 Export Encrypted (.enc.json)
@@ -1216,15 +1482,13 @@ export default function FieldPulsePage() {
             </div>
             <div className="code-block" style={{ fontSize: 10.5, color: "#6ee7b7" }}>
               {airGapStatus}
-              {"\n"}Zero-Trust Cloud Sync: IPs, secrets, operator IDs &amp; GPS auto-redacted before
-              any Cloud Gemini call + Firebase App Check anti-spoofing attestation.
             </div>
           </div>
 
           <div className="field-label">Firebase App Check &amp; Hybrid SDK Telemetry</div>
           <div className="code-block">
-            {`Provider: ${appCheck.provider}\nToken Attested: ${
-              appCheck.tokenIssued ? `YES (${appCheck.tokenPreview})` : "Zero-Config Local Mode"
+            {`Provider: ${appCheck.provider}\nLive Token Verified: ${
+              appCheck.tokenIssued ? `YES (${appCheck.tokenPreview})` : "NO (Zero-Config Demo Mode)"
             }\nChrome Nano: ${nanoStatus}\nNote: ${appCheck.note}`}
           </div>
         </section>

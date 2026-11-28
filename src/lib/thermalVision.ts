@@ -15,21 +15,64 @@ export interface LocalImageTelemetry {
  * so judges can test multimodal offline photo compression & hotspot detection in one click.
  */
 export function generateSampleThermalImage(
-  kind: "substation" | "flange"
+  kind: "substation" | "flange" | "home_panel" | "home_gas"
 ): Promise<LocalImageTelemetry> {
   return new Promise((resolve) => {
     const canvas = document.createElement("canvas");
     canvas.width = 480;
     canvas.height = 300;
     const ctx = canvas.getContext("2d");
+    const meta = {
+      substation: {
+        file: "substation-t2-flir.jpg",
+        label: "FLIR-EDGE · T-2 BUSHING · PEAK 94.2C",
+        roi: "ROI HOTSPOT DETECTED (SUBSTATION CANVAS)",
+        temp: 94.2,
+        pct: 18.4,
+        cx: 245,
+        cy: 132,
+        rad: 88,
+      },
+      flange: {
+        file: "flange-b04-thermal.jpg",
+        label: "FLIR-EDGE · FLANGE B-04 · GLYCOL WEEP 68.5C",
+        roi: "ROI COOLING ANOMALY (LOCAL CANVAS)",
+        temp: 68.5,
+        pct: 11.6,
+        cx: 195,
+        cy: 172,
+        rad: 66,
+      },
+      home_panel: {
+        file: "home-basement-panel.jpg",
+        label: "HOME-EDGE · BASEMENT BREAKER + WATER · 54.0C",
+        roi: "MOISTURE + WARM BREAKER ROI (LOCAL CANVAS)",
+        temp: 54.0,
+        pct: 14.2,
+        cx: 230,
+        cy: 150,
+        rad: 74,
+      },
+      home_gas: {
+        file: "home-gas-meter-valve.jpg",
+        label: "HOME-EDGE · EXTERIOR GAS VALVE · 29.4C",
+        roi: "VALVE SHUTOFF INSPECTION PHOTO (LOCAL CANVAS)",
+        temp: 29.4,
+        pct: 6.8,
+        cx: 210,
+        cy: 165,
+        rad: 52,
+      },
+    }[kind];
+
     if (!ctx) {
       resolve({
-        fileName: `${kind}-flir.jpg`,
-        originalBytes: 1_840_000,
+        fileName: meta.file,
+        originalBytes: 2_450_000,
         compressedBytes: 9_400,
-        bandwidthSavedPct: 99.5,
-        hotspotPct: kind === "substation" ? 18.4 : 9.2,
-        estimatedPeakTempC: kind === "substation" ? 94.2 : 68.5,
+        bandwidthSavedPct: 99.6,
+        hotspotPct: meta.pct,
+        estimatedPeakTempC: meta.temp,
         previewDataUrl: "",
         base64Payload: "",
         mimeType: "image/jpeg",
@@ -37,7 +80,6 @@ export function generateSampleThermalImage(
       return;
     }
 
-    // Deep thermal blue/purple background
     const bg = ctx.createLinearGradient(0, 0, 480, 300);
     bg.addColorStop(0, "#0b1033");
     bg.addColorStop(0.6, "#1f1454");
@@ -45,18 +87,13 @@ export function generateSampleThermalImage(
     ctx.fillStyle = bg;
     ctx.fillRect(0, 0, 480, 300);
 
-    // Equipment silhouette
     ctx.fillStyle = "#2b1d6b";
     ctx.fillRect(85, 65, 310, 175);
     ctx.strokeStyle = "#4c3899";
     ctx.lineWidth = 2;
     ctx.strokeRect(85, 65, 310, 175);
 
-    // Thermal hotspot glow
-    const cx = kind === "substation" ? 245 : 195;
-    const cy = kind === "substation" ? 132 : 172;
-    const rad = kind === "substation" ? 88 : 66;
-    const glow = ctx.createRadialGradient(cx, cy, 8, cx, cy, rad);
+    const glow = ctx.createRadialGradient(meta.cx, meta.cy, 8, meta.cx, meta.cy, meta.rad);
     glow.addColorStop(0, "#fffbe6");
     glow.addColorStop(0.28, "#facc15");
     glow.addColorStop(0.55, "#f97316");
@@ -64,40 +101,33 @@ export function generateSampleThermalImage(
     glow.addColorStop(1, "rgba(185, 28, 28, 0)");
     ctx.fillStyle = glow;
     ctx.beginPath();
-    ctx.arc(cx, cy, rad, 0, Math.PI * 2);
+    ctx.arc(meta.cx, meta.cy, meta.rad, 0, Math.PI * 2);
     ctx.fill();
 
-    // Crosshair + HUD overlay
     ctx.strokeStyle = "#38bdf8";
     ctx.lineWidth = 1.5;
-    ctx.strokeRect(cx - 38, cy - 38, 76, 76);
+    ctx.strokeRect(meta.cx - 38, meta.cy - 38, 76, 76);
     ctx.fillStyle = "#f8fafc";
     ctx.font = "bold 13px monospace";
-    ctx.fillText(
-      kind === "substation"
-        ? "FLIR-EDGE · T-2 BUSHING · PEAK 94.2C"
-        : "FLIR-EDGE · FLANGE B-04 · GLYCOL WEEP 68.5C",
-      14,
-      24
-    );
+    ctx.fillText(meta.label, 14, 24);
     ctx.font = "11px monospace";
     ctx.fillStyle = "#fde047";
-    ctx.fillText(`ROI HOTSPOT DETECTED (LOCAL CANVAS)`, 14, 284);
+    ctx.fillText(meta.roi, 14, 284);
 
     const dataUrl = canvas.toDataURL("image/jpeg", 0.65);
     const base64Payload = dataUrl.split(",")[1] || "";
     const compressedBytes = Math.round((base64Payload.length * 3) / 4);
-    const simulatedRawCameraBytes = 2_450_000; // typical 2.45 MB smartphone/FLIR JPEG
+    const simulatedRawCameraBytes = 2_450_000;
 
     resolve({
-      fileName: kind === "substation" ? "substation-t2-flir.jpg" : "flange-b04-thermal.jpg",
+      fileName: meta.file,
       originalBytes: simulatedRawCameraBytes,
       compressedBytes,
       bandwidthSavedPct: Number(
         (((simulatedRawCameraBytes - compressedBytes) / simulatedRawCameraBytes) * 100).toFixed(1)
       ),
-      hotspotPct: kind === "substation" ? 18.4 : 11.6,
-      estimatedPeakTempC: kind === "substation" ? 94.2 : 68.5,
+      hotspotPct: meta.pct,
+      estimatedPeakTempC: meta.temp,
       previewDataUrl: dataUrl,
       base64Payload,
       mimeType: "image/jpeg",
